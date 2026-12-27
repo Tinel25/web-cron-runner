@@ -434,18 +434,38 @@ async function updateGitHubSecret(b64Value) {
         }
 
         const apiStatus = apiRes.status();
-        const apiData = await apiRes.json().catch(() => null);
-
-        if (apiStatus === 401 || apiStatus === 403) {
-          logStep('open', { idx: i, api: apiStatus });
-          stopReason = 'api_auth_error';
-          await sendAlert('Session expirée pendant le traitement : renouvellement nécessaire.');
-          break;
-        }
+        const resHeaders = apiRes.headers();
+        const contentType = (resHeaders['content-type'] || '').split(';')[0].trim();
+        const apiText = await apiRes.text().catch(() => '');
+        let apiData = null;
+        try {
+          apiData = JSON.parse(apiText);
+        } catch {}
 
         if (!apiRes.ok() || !apiData) {
-          logStep('open', { idx: i, api: apiStatus });
-          stopReason = `api_http_${apiStatus}`;
+          const rawErr = apiData?.code || apiData?.error || apiData?.message || '';
+          const cleanErr = rawErr
+            ? String(rawErr).replace(/https?:\/\/\S+/gi, '[url]').replace(/\s+/g, '_').slice(0, 80)
+            : `non_json_${apiText.length}`;
+
+          logStep('open', {
+            idx: i,
+            api: apiStatus,
+            ct: contentType || '?',
+            srv: resHeaders['server'] || '?',
+            cf: resHeaders['cf-mitigated'] || 'none',
+            err: cleanErr
+          });
+
+          if (apiStatus === 401) {
+            stopReason = 'api_auth_error';
+            await sendAlert('Session expirée pendant le traitement : renouvellement nécessaire.');
+          } else if (apiStatus === 403) {
+            stopReason = 'api_forbidden';
+            await sendAlert(`Refus serveur (403) : ${cleanErr}`);
+          } else {
+            stopReason = `api_http_${apiStatus}`;
+          }
           break;
         }
 
