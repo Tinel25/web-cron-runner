@@ -2,8 +2,6 @@ name: Scheduled Web Runner
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '17 * * * *'
 
 concurrency:
   group: web-cron-runner
