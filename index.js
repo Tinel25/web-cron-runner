@@ -148,6 +148,27 @@ async function readCounterFromDom(page) {
   }
 }
 
+async function inspectPageBlockers(page) {
+  try {
+    return await page.evaluate(() => {
+      const html = (document.documentElement?.innerHTML || '').toLowerCase();
+      const text = (document.body?.innerText || '').toLowerCase();
+      const captcha =
+        html.includes('challenges.cloudflare.com') ||
+        html.includes('turnstile') ||
+        html.includes('hcaptcha') ||
+        html.includes('recaptcha') ||
+        text.includes('vérifier que vous êtes humain') ||
+        text.includes('vérification humaine') ||
+        text.includes('captcha');
+      const modal = Boolean(document.querySelector('[role="dialog"], dialog[open]'));
+      return { captcha, modal };
+    });
+  } catch {
+    return { captcha: false, modal: false };
+  }
+}
+
 function getOpenButton(page) {
   return page
     .locator(
@@ -418,6 +439,14 @@ async function updateGitHubSecret(b64Value) {
           break;
         }
 
+        const postLog = [];
+        const onRes = (res) => {
+          if (res.request().method() === 'POST' && postLog.length < 5) {
+            postLog.push(`${res.status()}:${safePath(res.url())}`);
+          }
+        };
+        page.on('response', onRes);
+
         const apiPromise = page
           .waitForResponse(
             (res) =>
@@ -426,12 +455,45 @@ async function updateGitHubSecret(b64Value) {
           )
           .catch(() => null);
 
-        await openBtn.click().catch(() => {});
-        const apiRes = await apiPromise;
+        const btnDisabled = await openBtn.isDisabled().catch(() => false);
+        let clickStatus = 'ok';
+        try {
+          await openBtn.click({ timeout: 5000 });
+        } catch (err) {
+          const msg = String(err?.message || err?.name || 'err').toLowerCase();
+          if (msg.includes('intercepts pointer events')) clickStatus = 'intercepted';
+          else if (msg.includes('timeout')) clickStatus = 'timeout';
+          else clickStatus = 'error';
+        }
+
+        const apiRes = clickStatus === 'ok' ? await apiPromise : null;
+        page.off('response', onRes);
 
         if (!apiRes) {
-          logStep('open', { idx: i, api: 'timeout' });
-          stopReason = 'api_timeout';
+          const blockers = await inspectPageBlockers(page);
+          const counterAfter = await readCounterFromDom(page);
+
+          logStep('open', {
+            idx: i,
+            api: 'timeout',
+            click: clickStatus,
+            disabled: btnDisabled,
+            modal: blockers.modal,
+            captcha: blockers.captcha,
+            counterAfter: counterAfter === null ? 'null' : counterAfter,
+            posts: postLog.length ? postLog.join(',') : 'none'
+          });
+
+          stopReason = blockers.captcha ? 'captcha_detected' : 'api_timeout';
+          if (blockers.captcha) {
+            await sendAlert(
+              `Vérification humaine / captcha détecté sur la page (${openedCount} paquet(s) ouvert(s)).`
+            );
+          } else {
+            await sendAlert(
+              `Ouverture bloquée sans réponse API (click=${clickStatus}, modal=${blockers.modal}).`
+            );
+          }
           break;
         }
 
@@ -472,6 +534,7 @@ async function updateGitHubSecret(b64Value) {
             await sendAlert(`Refus serveur (403) : ${cleanErr}`);
           } else {
             stopReason = `api_http_${apiStatus}`;
+            await sendAlert(`Erreur serveur (${apiStatus}) : ${cleanErr}`);
           }
           break;
         }
