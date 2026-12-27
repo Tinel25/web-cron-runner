@@ -14,6 +14,12 @@ const GITHUB_REPOSITORY = process.env.GITHUB_REPOSITORY?.trim();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const randInt = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
 
+const RARITY_META = {
+  L: { order: 1, emoji: '🟨', label: 'L', color: 0xfacc15 },
+  UR: { order: 2, emoji: '🟧', label: 'UR', color: 0xf97316 },
+  SR: { order: 3, emoji: '🩷', label: 'SR', color: 0xec4899 }
+};
+
 function logStep(step, fields = {}) {
   const parts = Object.entries(fields)
     .filter(([, v]) => v !== undefined)
@@ -21,17 +27,56 @@ function logStep(step, fields = {}) {
   console.log(`[Task] step=${step}${parts.length ? ' ' + parts.join(' ') : ''}`);
 }
 
-async function sendNotification(content) {
+async function sendWebhook(payload) {
   if (!NOTIFY_WEBHOOK) return;
   try {
-    await fetch(NOTIFY_WEBHOOK, {
+    const res = await fetch(NOTIFY_WEBHOOK, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content })
+      body: JSON.stringify(payload)
     });
+    if (!res.ok) logStep('notify_err', { http: res.status });
   } catch {
-    logStep('notify_err');
+    logStep('notify_err', { http: 0 });
   }
+}
+
+async function sendAlert(content) {
+  await sendWebhook({ content });
+}
+
+async function sendDropsSummary(hits, openedCount) {
+  if (!hits.length) return;
+
+  const sorted = [...hits].sort((a, b) => {
+    const diff = RARITY_META[a.rarity].order - RARITY_META[b.rarity].order;
+    if (diff !== 0) return diff;
+    return Number(b.isShiny) - Number(a.isShiny);
+  });
+
+  const bestColor = RARITY_META[sorted[0].rarity].color;
+  const lines = sorted.map((h) => {
+    const meta = RARITY_META[h.rarity];
+    const shinyTag = h.isShiny ? ' ✨ **SHINY**' : '';
+    return `${meta.emoji} **[${meta.label}]** ${h.title}${shinyTag}`;
+  });
+
+  let description = lines.join('\n');
+  if (description.length > 3900) {
+    description = description.slice(0, 3880) + '\n…';
+  }
+
+  await sendWebhook({
+    embeds: [
+      {
+        title: `Tirages notables (${sorted.length})`,
+        description,
+        color: bestColor,
+        footer: { text: `${openedCount} paquet(s) ouvert(s)` },
+        timestamp: new Date().toISOString()
+      }
+    ]
+  });
 }
 
 function getRootDomain(urlStr) {
@@ -140,6 +185,14 @@ async function waitForPageReady(page, timeoutMs = 15000) {
   };
 }
 
+function normalizeNotableRarity(rawRarity) {
+  const r = String(rawRarity || '').trim().toUpperCase();
+  if (r === 'L' || r === 'LEG' || r.startsWith('LEGENDAIR') || r === 'LEGENDARY') return 'L';
+  if (r === 'UR') return 'UR';
+  if (r === 'SR') return 'SR';
+  return null;
+}
+
 function extractNotableCards(apiData) {
   if (!apiData || !Array.isArray(apiData.cards)) return [];
 
@@ -154,14 +207,8 @@ function extractNotableCards(apiData) {
   const hits = [];
   for (const card of apiData.cards) {
     if (!card || typeof card !== 'object') continue;
-    const rarity = String(card.rarity || '').trim().toUpperCase();
-    const isLegendary =
-      rarity === 'L' ||
-      rarity === 'LEG' ||
-      rarity.startsWith('LEGENDAIR') ||
-      rarity === 'LEGENDARY';
-
-    if (!isLegendary) continue;
+    const rarity = normalizeNotableRarity(card.rarity);
+    if (!rarity) continue;
 
     let isShiny = false;
     if (typeof card.is_shiny === 'boolean') {
@@ -181,7 +228,7 @@ function extractNotableCards(apiData) {
     );
     const title = titleKey && card[titleKey] ? String(card[titleKey]) : 'Inconnu';
 
-    hits.push({ title, isShiny });
+    hits.push({ rarity, title, isShiny });
   }
   return hits;
 }
@@ -310,6 +357,7 @@ async function updateGitHubSecret(b64Value) {
 
   let stopReason = 'completed';
   let openedCount = 0;
+  const sessionHits = [];
 
   try {
     const context = await browser.newContext({
@@ -343,16 +391,16 @@ async function updateGitHubSecret(b64Value) {
 
     if (navStatus === 401 || ready.status === 'login') {
       stopReason = 'auth_required';
-      await sendNotification('Session expirée : renouvellement nécessaire.');
+      await sendAlert('Session expirée : renouvellement nécessaire.');
     } else if (navStatus === 403 || ready.status === 'cf') {
       stopReason = 'cf_blocked';
-      await sendNotification('Blocage de sécurité détecté lors de la tâche planifiée.');
+      await sendAlert('Blocage de sécurité détecté lors de la tâche planifiée.');
     } else if (ready.counter === 0) {
       stopReason = 'none_available';
     } else if (!ready.btnVisible) {
       stopReason = 'button_not_found';
     } else {
-      const maxLoops = 20;
+      const maxLoops = 25;
       let remaining = ready.counter;
 
       for (let i = 1; i <= maxLoops; i++) {
@@ -391,7 +439,7 @@ async function updateGitHubSecret(b64Value) {
         if (apiStatus === 401 || apiStatus === 403) {
           logStep('open', { idx: i, api: apiStatus });
           stopReason = 'api_auth_error';
-          await sendNotification('Session expirée pendant le traitement : renouvellement nécessaire.');
+          await sendAlert('Session expirée pendant le traitement : renouvellement nécessaire.');
           break;
         }
 
@@ -409,6 +457,8 @@ async function updateGitHubSecret(b64Value) {
         }
 
         const hits = extractNotableCards(apiData);
+        sessionHits.push(...hits);
+
         logStep('open', {
           idx: i,
           api: apiStatus,
@@ -416,11 +466,6 @@ async function updateGitHubSecret(b64Value) {
           remaining: remaining === null ? '?' : remaining,
           notable: hits.length
         });
-
-        for (const hit of hits) {
-          const label = hit.isShiny ? 'Légendaire Shiny ✨' : 'Légendaire';
-          await sendNotification(`Tirage remarquable (${label}) : **${hit.title}** !`);
-        }
 
         if (remaining !== null && remaining <= 0) {
           stopReason = 'all_opened';
@@ -431,6 +476,8 @@ async function updateGitHubSecret(b64Value) {
         await dismissRevealOrReload(page, targetUrl);
       }
     }
+
+    await sendDropsSummary(sessionHits, openedCount);
 
     const updatedRaw = await context.storageState();
     const updatedState = filterStorageState(updatedRaw, APP_URL);
@@ -452,7 +499,7 @@ async function updateGitHubSecret(b64Value) {
     await browser.close();
   }
 
-  logStep('done', { opened: openedCount, reason: stopReason });
+  logStep('done', { opened: openedCount, notable: sessionHits.length, reason: stopReason });
 })().catch((err) => {
   logStep('fatal', { name: err?.name || 'Error' });
   process.exit(1);
