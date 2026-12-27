@@ -148,24 +148,108 @@ async function readCounterFromDom(page) {
   }
 }
 
-async function inspectPageBlockers(page) {
+async function getModalInfo(page) {
   try {
     return await page.evaluate(() => {
+      const dialog = document.querySelector('[role="dialog"], dialog[open]');
+      if (!dialog) return { open: false, text: '', isVerify: false };
+      const style = window.getComputedStyle(dialog);
+      if (style.display === 'none' || style.visibility === 'hidden') {
+        return { open: false, text: '', isVerify: false };
+      }
+      const text = (dialog.innerText || '').replace(/\s+/g, ' ').trim();
+      const lower = text.toLowerCase();
+      const html = (dialog.innerHTML || '').toLowerCase();
+      const isVerify =
+        html.includes('turnstile') ||
+        html.includes('hcaptcha') ||
+        html.includes('recaptcha') ||
+        html.includes('challenges.cloudflare.com') ||
+        lower.includes('humain') ||
+        lower.includes('human') ||
+        lower.includes('robot') ||
+        lower.includes('captcha') ||
+        lower.includes('vérif') ||
+        lower.includes('verif');
+      return { open: true, text: text.slice(0, 160), isVerify };
+    });
+  } catch {
+    return { open: false, text: '', isVerify: false };
+  }
+}
+
+async function dismissBlockingModal(page) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const info = await getModalInfo(page);
+    if (!info.open) return { blocked: false, isVerify: false, text: '' };
+
+    if (info.isVerify) {
+      logStep('modal', { attempt, action: 'verify_detected' });
+      return { blocked: true, isVerify: true, text: info.text };
+    }
+
+    const dialog = page.locator('[role="dialog"], dialog[open]').first();
+    const dismissBtn = dialog
+      .locator(
+        [
+          'button:has-text("Compris")',
+          'button:has-text("Fermer")',
+          'button:has-text("Continuer")',
+          'button:has-text("OK")',
+          'button:has-text("Accepter")',
+          'button:has-text("Passer")',
+          'button:has-text("Plus tard")',
+          'button:has-text("Récupérer")',
+          'button[aria-label*="Fermer" i]',
+          'button[aria-label*="Close" i]',
+          'button:has-text("×")',
+          'button:has-text("✕")'
+        ].join(', ')
+      )
+      .first();
+
+    if (await dismissBtn.isVisible({ timeout: 1000 }).catch(() => false)) {
+      await dismissBtn.click({ timeout: 3000 }).catch(() => {});
+      logStep('modal', { attempt, action: 'click_btn' });
+    } else {
+      await page.keyboard.press('Escape').catch(() => {});
+      logStep('modal', { attempt, action: 'escape' });
+    }
+
+    await sleep(randInt(600, 1000));
+  }
+
+  const finalInfo = await getModalInfo(page);
+  return {
+    blocked: finalInfo.open,
+    isVerify: finalInfo.isVerify,
+    text: finalInfo.text
+  };
+}
+
+async function inspectPageBlockers(page) {
+  try {
+    const modalInfo = await getModalInfo(page);
+    const captcha = await page.evaluate(() => {
       const html = (document.documentElement?.innerHTML || '').toLowerCase();
       const text = (document.body?.innerText || '').toLowerCase();
-      const captcha =
+      return (
         html.includes('challenges.cloudflare.com') ||
         html.includes('turnstile') ||
         html.includes('hcaptcha') ||
         html.includes('recaptcha') ||
         text.includes('vérifier que vous êtes humain') ||
         text.includes('vérification humaine') ||
-        text.includes('captcha');
-      const modal = Boolean(document.querySelector('[role="dialog"], dialog[open]'));
-      return { captcha, modal };
+        text.includes('captcha')
+      );
     });
+    return {
+      captcha: captcha || modalInfo.isVerify,
+      modal: modalInfo.open,
+      modalText: modalInfo.text
+    };
   } catch {
-    return { captcha: false, modal: false };
+    return { captcha: false, modal: false, modalText: '' };
   }
 }
 
@@ -432,6 +516,18 @@ async function updateGitHubSecret(b64Value) {
           break;
         }
 
+        const modalCheck = await dismissBlockingModal(page);
+        if (modalCheck.blocked) {
+          stopReason = modalCheck.isVerify ? 'modal_verify' : 'modal_blocked';
+          const preview = modalCheck.text ? ` — "${modalCheck.text}"` : '';
+          await sendAlert(
+            modalCheck.isVerify
+              ? `Vérification humaine demandée (${openedCount} paquet(s) ouvert(s))${preview}`
+              : `Pop-up bloquante impossible à fermer (${openedCount} paquet(s) ouvert(s))${preview}`
+          );
+          break;
+        }
+
         const openBtn = getOpenButton(page);
         const visible = await openBtn.isVisible({ timeout: 5000 }).catch(() => false);
         if (!visible) {
@@ -485,13 +581,14 @@ async function updateGitHubSecret(b64Value) {
           });
 
           stopReason = blockers.captcha ? 'captcha_detected' : 'api_timeout';
+          const preview = blockers.modalText ? ` — "${blockers.modalText}"` : '';
           if (blockers.captcha) {
             await sendAlert(
-              `Vérification humaine / captcha détecté sur la page (${openedCount} paquet(s) ouvert(s)).`
+              `Vérification humaine / captcha détecté sur la page (${openedCount} paquet(s) ouvert(s))${preview}`
             );
           } else {
             await sendAlert(
-              `Ouverture bloquée sans réponse API (click=${clickStatus}, modal=${blockers.modal}).`
+              `Ouverture bloquée sans réponse API (click=${clickStatus}, modal=${blockers.modal})${preview}`
             );
           }
           break;
