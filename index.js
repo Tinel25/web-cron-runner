@@ -237,9 +237,9 @@ async function dismissRevealOrReload(page, targetUrl) {
   const revealBtn = page
     .locator('button:has-text("Tout révéler"), [role="button"]:has-text("Tout révéler")')
     .first();
-  if (await revealBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+  if (await revealBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
     await revealBtn.click().catch(() => {});
-    await sleep(randInt(800, 1400));
+    await sleep(randInt(1200, 2200));
   }
 
   const closeBtn = page
@@ -247,13 +247,13 @@ async function dismissRevealOrReload(page, targetUrl) {
       'button:has-text("Fermer"), button:has-text("Continuer"), button:has-text("Retour"), [role="button"]:has-text("Fermer")'
     )
     .first();
-  if (await closeBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+  if (await closeBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
     await closeBtn.click().catch(() => {});
-    await sleep(randInt(800, 1400));
+    await sleep(randInt(1000, 1800));
   }
 
   const openBtn = getOpenButton(page);
-  if (!(await openBtn.isVisible({ timeout: 2500 }).catch(() => false))) {
+  if (!(await openBtn.isVisible({ timeout: 3000 }).catch(() => false))) {
     await page.goto(targetUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
     await waitForPageReady(page, 10000);
   }
@@ -340,7 +340,7 @@ async function updateGitHubSecret(b64Value) {
   }
 
   const initialState = filterStorageState(rawState, APP_URL);
-  const initialCookiesSerialized = JSON.stringify(initialState?.cookies || []);
+  const initialStateSerialized = JSON.stringify(initialState || {});
 
   logStep('init', {
     ci: IS_CI,
@@ -400,6 +400,8 @@ async function updateGitHubSecret(b64Value) {
     } else if (!ready.btnVisible) {
       stopReason = 'button_not_found';
     } else {
+      await sleep(randInt(1500, 3500));
+
       const maxLoops = 25;
       let remaining = ready.counter;
 
@@ -460,6 +462,11 @@ async function updateGitHubSecret(b64Value) {
           if (apiStatus === 401) {
             stopReason = 'api_auth_error';
             await sendAlert('Session expirée pendant le traitement : renouvellement nécessaire.');
+          } else if (apiStatus === 403 && cleanErr.toLowerCase().includes('human_verification')) {
+            stopReason = 'human_verification';
+            await sendAlert(
+              `Pause anti-bot demandée (${openedCount} paquet(s) ouvert(s)). Nouvelle tentative au prochain créneau.`
+            );
           } else if (apiStatus === 403) {
             stopReason = 'api_forbidden';
             await sendAlert(`Refus serveur (403) : ${cleanErr}`);
@@ -492,8 +499,12 @@ async function updateGitHubSecret(b64Value) {
           break;
         }
 
-        await sleep(randInt(1200, 2400));
+        await sleep(randInt(1800, 3200));
         await dismissRevealOrReload(page, targetUrl);
+
+        const cooldownMs = randInt(10000, 20000);
+        logStep('wait', { ms: cooldownMs });
+        await sleep(cooldownMs);
       }
     }
 
@@ -502,8 +513,8 @@ async function updateGitHubSecret(b64Value) {
     const updatedRaw = await context.storageState();
     const updatedState = filterStorageState(updatedRaw, APP_URL);
     if (updatedState && updatedState.cookies.length > 0) {
-      const updatedSerialized = JSON.stringify(updatedState.cookies);
-      const changed = updatedSerialized !== initialCookiesSerialized;
+      const updatedSerialized = JSON.stringify(updatedState);
+      const changed = updatedSerialized !== initialStateSerialized;
 
       if (!IS_CI) {
         fs.writeFileSync('session.json', JSON.stringify(updatedState, null, 2));
