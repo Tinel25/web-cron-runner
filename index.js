@@ -17,7 +17,7 @@ const GITHUB_REPOSITORY = process.env.GITHUB_REPOSITORY?.trim();
 const MAX_PACKS_PER_RUN = 3;
 const PACK_COOLDOWN_MIN_MS = 25000;
 const PACK_COOLDOWN_MAX_MS = 45000;
-const NOTIFY_COMMON_SUMMARY = true; // Passe à false une fois vérifié si tu ne veux que les SR/UR/L
+const NOTIFY_COMMON_SUMMARY = true; // Passer à false une fois vérifié pour n'avoir que SR/UR/L
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const randInt = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
@@ -377,4 +377,495 @@ async function waitForPageReady(page, timeoutMs = 15000) {
       return { status: 'login', path: pathName, counter: null, btnVisible: false };
     }
     if (await isCloudflareChallenge(page)) {
-      return { status: 'cf', path: pathName, counter
+      return { status: 'cf', path: pathName, counter: null, btnVisible: false };
+    }
+
+    const counter = await readCounterFromDom(page);
+    const btnVisible = await openBtn.isVisible().catch(() => false);
+    if (btnVisible || counter !== null) {
+      return { status: 'ready', path: pathName, counter, btnVisible };
+    }
+    await sleep(500);
+  }
+
+  return {
+    status: 'timeout',
+    path: safePath(page.url()),
+    counter: await readCounterFromDom(page),
+    btnVisible: await openBtn.isVisible().catch(() => false)
+  };
+}
+
+function normalizeNotableRarity(rawRarity) {
+  const r = String(rawRarity || '').trim().toUpperCase();
+  if (r === 'L' || r === 'LEG' || r.startsWith('LEGENDAIR') || r === 'LEGENDARY') return 'L';
+  if (r === 'UR' || r === 'ULTRA RARE' || r === 'ULTRA_RARE') return 'UR';
+  if (r === 'SR' || r === 'SUPER RARE' || r === 'SUPER_RARE') return 'SR';
+  return null;
+}
+
+function parsePackData(apiData) {
+  const cards =
+    (Array.isArray(apiData?.cards) && apiData.cards) ||
+    (Array.isArray(apiData?.pull?.cards) && apiData.pull.cards) ||
+    (Array.isArray(apiData?.pack?.cards) && apiData.pack.cards) ||
+    null;
+
+  if (!cards) {
+    return {
+      cards: null,
+      rarities: [],
+      hits: [],
+      keys: Object.keys(apiData || {}).join(',') || 'empty'
+    };
+  }
+
+  const ownedMap = new Map();
+  if (Array.isArray(apiData.owned_copies)) {
+    for (const oc of apiData.owned_copies) {
+      if (oc?.id !== undefined) ownedMap.set(oc.id, oc);
+      if (oc?.card_id !== undefined) ownedMap.set(oc.card_id, oc);
+    }
+  }
+
+  const rarities = [];
+  const hits = [];
+
+  for (const card of cards) {
+    if (!card || typeof card !== 'object') continue;
+    const rawRarity = card.rarity ?? card.tier ?? '?';
+    const cleanRarity = String(rawRarity).trim().toUpperCase() || '?';
+    rarities.push(cleanRarity);
+
+    const rarity = normalizeNotableRarity(rawRarity);
+    if (!rarity) continue;
+
+    let isShiny = false;
+    if (typeof card.is_shiny === 'boolean') {
+      isShiny = card.is_shiny;
+    } else if (typeof card.shiny === 'boolean') {
+      isShiny = card.shiny;
+    } else if (Array.isArray(card.owned_copies) && card.owned_copies.length > 0) {
+      const latest = card.owned_copies[card.owned_copies.length - 1];
+      isShiny = Boolean(latest?.is_shiny);
+    } else {
+      const owned = ownedMap.get(card.id) || ownedMap.get(card.user_card_id);
+      isShiny = Boolean(owned?.is_shiny);
+    }
+
+    const titleKey = Object.keys(card).find(
+      (k) => k.endsWith('_title') || k === 'title' || k === 'name'
+    );
+    const title = titleKey && card[titleKey] ? String(card[titleKey]) : 'Inconnu';
+
+    hits.push({ rarity, title, isShiny });
+  }
+
+  return { cards, rarities, hits, keys: null };
+}
+
+async function dismissRevealOrReload(page, targetUrl) {
+  const revealBtn = page
+    .locator('button:has-text("Tout révéler"), [role="button"]:has-text("Tout révéler")')
+    .first();
+  if (await revealBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+    await revealBtn.click().catch(() => {});
+    await sleep(randInt(1200, 2200));
+  }
+
+  const closeBtn = page
+    .locator(
+      'button:has-text("Fermer"), button:has-text("Continuer"), button:has-text("Retour"), [role="button"]:has-text("Fermer")'
+    )
+    .first();
+  if (await closeBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+    await closeBtn.click().catch(() => {});
+    await sleep(randInt(1000, 1800));
+  }
+
+  const openBtn = getOpenButton(page);
+  if (!(await openBtn.isVisible({ timeout: 3000 }).catch(() => false))) {
+    await page.goto(targetUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
+    await waitForPageReady(page, 10000);
+  }
+}
+
+async function updateGitHubSecret(b64Value) {
+  if (!IS_CI || !SESSION_GH_TOKEN || !GITHUB_REPOSITORY) {
+    logStep('session_sync', { status: 'skipped' });
+    return;
+  }
+
+  let sodium;
+  try {
+    const mod = await import('libsodium-wrappers');
+    sodium = mod.default || mod;
+    await sodium.ready;
+  } catch {
+    logStep('session_sync', { status: 'missing_pkg' });
+    return;
+  }
+
+  const headers = {
+    Authorization: `Bearer ${SESSION_GH_TOKEN}`,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'Content-Type': 'application/json'
+  };
+
+  try {
+    const keyRes = await fetch(
+      `https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/secrets/public-key`,
+      { headers }
+    );
+    if (!keyRes.ok) {
+      logStep('session_sync', { status: `key_err_${keyRes.status}` });
+      return;
+    }
+
+    const { key, key_id } = await keyRes.json();
+    const binKey = sodium.from_base64(key, sodium.base64_variants.ORIGINAL);
+    const binSec = sodium.from_string(b64Value);
+    const encBytes = sodium.crypto_box_seal(binSec, binKey);
+    const encrypted_value = sodium.to_base64(encBytes, sodium.base64_variants.ORIGINAL);
+
+    const putRes = await fetch(
+      `https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/secrets/SESSION_STATE_B64`,
+      {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ encrypted_value, key_id })
+      }
+    );
+    logStep('session_sync', { status: putRes.ok ? 'ok' : `put_err_${putRes.status}` });
+  } catch {
+    logStep('session_sync', { status: 'exception' });
+  }
+}
+
+(async () => {
+  if (!APP_URL) {
+    logStep('error', { reason: 'missing_app_url' });
+    process.exit(1);
+  }
+
+  let rawState = null;
+  if (IS_CI) {
+    if (!SESSION_STATE_B64) {
+      logStep('error', { reason: 'missing_session_secret' });
+      process.exit(1);
+    }
+    try {
+      rawState = JSON.parse(Buffer.from(SESSION_STATE_B64, 'base64').toString('utf8'));
+    } catch {
+      logStep('error', { reason: 'invalid_session_b64' });
+      process.exit(1);
+    }
+  } else if (fs.existsSync('session.json')) {
+    try {
+      rawState = JSON.parse(fs.readFileSync('session.json', 'utf8'));
+    } catch {
+      logStep('error', { reason: 'invalid_local_session' });
+      process.exit(1);
+    }
+  }
+
+  const initialState = filterStorageState(rawState, APP_URL);
+  const initialStateSerialized = JSON.stringify(initialState || {});
+
+  logStep('init', {
+    ci: IS_CI,
+    cookies: initialState?.cookies?.length || 0,
+    origins: initialState?.origins?.length || 0,
+    maxPerRun: MAX_PACKS_PER_RUN
+  });
+
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wm-runner-'));
+  const context = await chromium.launchPersistentContext(profileDir, {
+    channel: IS_CI ? 'chrome' : 'msedge',
+    headless: false,
+    viewport: null,
+    locale: 'fr-FR',
+    timezoneId: 'Europe/Paris',
+    args: ['--window-size=1366,768']
+  });
+
+  let stopReason = 'completed';
+  let openedCount = 0;
+  let remaining = null;
+  let unexpectedKeys = null;
+  const sessionHits = [];
+  const rarityCounts = {};
+
+  function recordOpenedPack(apiData, idx, extraFields = {}) {
+    openedCount++;
+    if (typeof apiData.packs_remaining === 'number') {
+      remaining = apiData.packs_remaining;
+    } else if (remaining !== null) {
+      remaining = Math.max(0, remaining - 1);
+    }
+
+    const parsed = parsePackData(apiData);
+    if (!parsed.cards) {
+      unexpectedKeys = parsed.keys;
+    } else {
+      for (const r of parsed.rarities) {
+        rarityCounts[r] = (rarityCounts[r] || 0) + 1;
+      }
+      sessionHits.push(...parsed.hits);
+    }
+
+    logStep('open', {
+      idx,
+      api: 200,
+      ...extraFields,
+      cards: parsed.cards ? parsed.cards.length : 0,
+      rarities: parsed.rarities.length ? parsed.rarities.join(',') : `keys:${parsed.keys}`,
+      remaining: remaining === null ? '?' : remaining,
+      notable: parsed.hits.length
+    });
+  }
+
+  try {
+    if (initialState?.cookies?.length) {
+      await context.addCookies(initialState.cookies);
+    }
+
+    const page = context.pages()[0] || (await context.newPage());
+    const targetUrl = new URL('/pulls', APP_URL).toString();
+
+    const navResponse = await page
+      .goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
+      .catch(() => null);
+
+    const navStatus = navResponse ? navResponse.status() : 0;
+    const ready = await waitForPageReady(page, 15000);
+    remaining = ready.counter;
+
+    logStep('ready', {
+      http: navStatus,
+      state: ready.status,
+      path: ready.path,
+      counter: ready.counter === null ? 'null' : ready.counter,
+      btn: ready.btnVisible
+    });
+
+    if (navStatus === 401 || ready.status === 'login') {
+      stopReason = 'auth_required';
+      await sendAlert('Session expirée : renouvellement nécessaire.');
+    } else if (navStatus === 403 || ready.status === 'cf') {
+      stopReason = 'cf_blocked';
+      await sendAlert('Blocage de sécurité détecté lors de la tâche planifiée.');
+    } else if (ready.counter === 0) {
+      stopReason = 'none_available';
+    } else if (!ready.btnVisible) {
+      stopReason = 'button_not_found';
+    } else {
+      await sleep(randInt(2000, 4500));
+
+      const maxLoops = MAX_PACKS_PER_RUN + 3;
+      const maxTurnstileTries = 2;
+      let turnstileTries = 0;
+
+      for (let i = 1; i <= maxLoops; i++) {
+        if (openedCount >= MAX_PACKS_PER_RUN) {
+          stopReason = 'batch_limit';
+          break;
+        }
+        if (remaining !== null && remaining <= 0) {
+          stopReason = 'none_remaining';
+          break;
+        }
+
+        const modalCheck = await dismissBlockingModal(page);
+        if (modalCheck.blocked) {
+          if (modalCheck.isVerify && turnstileTries < maxTurnstileTries) {
+            turnstileTries++;
+            const res = await solveTurnstileModal(page);
+            if (res.solved) {
+              if (res.autoOpenData) {
+                recordOpenedPack(res.autoOpenData, i, { via: 'turnstile_auto' });
+                if (openedCount >= MAX_PACKS_PER_RUN) {
+                  stopReason = 'batch_limit';
+                  break;
+                }
+                await sleep(randInt(1800, 3200));
+                await dismissRevealOrReload(page, targetUrl);
+              }
+              await sleep(randInt(1500, 2800));
+              continue;
+            }
+          }
+
+          stopReason = modalCheck.isVerify ? 'modal_verify' : 'modal_blocked';
+          await sendAlert(
+            modalCheck.isVerify
+              ? `Vérification Cloudflare demandée (${openedCount} paquet(s) ouvert(s)).`
+              : `Pop-up bloquante impossible à fermer (${openedCount} paquet(s) ouvert(s)).`
+          );
+          break;
+        }
+
+        const openBtn = getOpenButton(page);
+        const visible = await openBtn.isVisible({ timeout: 5000 }).catch(() => false);
+        if (!visible) {
+          stopReason = 'button_disappeared';
+          break;
+        }
+
+        const apiPromise = page
+          .waitForResponse(
+            (res) =>
+              res.url().includes('/api/packs/open') && res.request().method() === 'POST',
+            { timeout: 15000 }
+          )
+          .catch(() => null);
+
+        let clickStatus = 'ok';
+        try {
+          await openBtn.click({ timeout: 5000 });
+        } catch (err) {
+          const msg = String(err?.message || err?.name || 'err').toLowerCase();
+          if (msg.includes('intercepts pointer events')) clickStatus = 'intercepted';
+          else if (msg.includes('timeout')) clickStatus = 'timeout';
+          else clickStatus = 'error';
+        }
+
+        const apiRes = clickStatus === 'ok' ? await apiPromise : null;
+
+        if (!apiRes) {
+          const blockers = await getModalInfo(page);
+          if (blockers.isVerify && turnstileTries < maxTurnstileTries) {
+            turnstileTries++;
+            const res = await solveTurnstileModal(page);
+            if (res.solved) {
+              if (res.autoOpenData) {
+                recordOpenedPack(res.autoOpenData, i, { via: 'turnstile_auto' });
+                if (openedCount >= MAX_PACKS_PER_RUN) {
+                  stopReason = 'batch_limit';
+                  break;
+                }
+                await sleep(randInt(1800, 3200));
+                await dismissRevealOrReload(page, targetUrl);
+              }
+              await sleep(randInt(1500, 2800));
+              continue;
+            }
+          }
+
+          logStep('open', {
+            idx: i,
+            api: 'timeout',
+            click: clickStatus,
+            modal: blockers.open,
+            captcha: blockers.isVerify
+          });
+          stopReason = blockers.isVerify ? 'captcha_detected' : 'api_timeout';
+          await sendAlert(
+            blockers.isVerify
+              ? `Vérification Cloudflare demandée (${openedCount} paquet(s) ouvert(s)).`
+              : `Ouverture bloquée sans réponse API (click=${clickStatus}, modal=${blockers.open}).`
+          );
+          break;
+        }
+
+        const apiStatus = apiRes.status();
+        const apiText = await apiRes.text().catch(() => '');
+        let apiData = null;
+        try {
+          apiData = JSON.parse(apiText);
+        } catch {}
+
+        if (!apiRes.ok() || !apiData) {
+          const rawErr = apiData?.code || apiData?.error || apiData?.message || '';
+          const cleanErr = rawErr
+            ? String(rawErr).replace(/https?:\/\/\S+/gi, '[url]').replace(/\s+/g, '_').slice(0, 80)
+            : `non_json_${apiText.length}`;
+
+          logStep('open', { idx: i, api: apiStatus, err: cleanErr });
+
+          if (
+            apiStatus === 403 &&
+            cleanErr.toLowerCase().includes('human_verification') &&
+            turnstileTries < maxTurnstileTries
+          ) {
+            turnstileTries++;
+            const res = await solveTurnstileModal(page);
+            if (res.solved) {
+              if (res.autoOpenData) {
+                recordOpenedPack(res.autoOpenData, i, { via: 'turnstile_auto' });
+                if (openedCount >= MAX_PACKS_PER_RUN) {
+                  stopReason = 'batch_limit';
+                  break;
+                }
+                await sleep(randInt(1800, 3200));
+                await dismissRevealOrReload(page, targetUrl);
+              }
+              await sleep(randInt(1500, 2800));
+              continue;
+            }
+          }
+
+          if (apiStatus === 401) {
+            stopReason = 'api_auth_error';
+            await sendAlert('Session expirée pendant le traitement : renouvellement nécessaire.');
+          } else if (apiStatus === 403 && cleanErr.toLowerCase().includes('human_verification')) {
+            stopReason = 'human_verification';
+            await sendAlert(
+              `Vérification Cloudflare demandée (${openedCount} paquet(s) ouvert(s)).`
+            );
+          } else {
+            stopReason = `api_http_${apiStatus}`;
+            await sendAlert(`Erreur serveur (${apiStatus}) : ${cleanErr}`);
+          }
+          break;
+        }
+
+        recordOpenedPack(apiData, i);
+
+        if (remaining !== null && remaining <= 0) {
+          stopReason = 'all_opened';
+          break;
+        }
+        if (openedCount >= MAX_PACKS_PER_RUN) {
+          stopReason = 'batch_limit';
+          break;
+        }
+
+        await sleep(randInt(1800, 3200));
+        await dismissRevealOrReload(page, targetUrl);
+
+        const cooldownMs = randInt(PACK_COOLDOWN_MIN_MS, PACK_COOLDOWN_MAX_MS);
+        logStep('wait', { ms: cooldownMs });
+        await sleep(cooldownMs);
+      }
+    }
+
+    await sendDropsSummary(sessionHits, openedCount, remaining, rarityCounts, unexpectedKeys);
+
+    const updatedRaw = await context.storageState();
+    const updatedState = filterStorageState(updatedRaw, APP_URL);
+    if (updatedState && updatedState.cookies.length > 0) {
+      const updatedSerialized = JSON.stringify(updatedState);
+      const changed = updatedSerialized !== initialStateSerialized;
+
+      if (!IS_CI) {
+        fs.writeFileSync('session.json', JSON.stringify(updatedState, null, 2));
+        logStep('session_local', { saved: true, changed });
+      } else if (changed) {
+        const newB64 = Buffer.from(JSON.stringify(updatedState), 'utf8').toString('base64');
+        await updateGitHubSecret(newB64);
+      } else {
+        logStep('session_sync', { status: 'unchanged' });
+      }
+    }
+  } finally {
+    await context.close();
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+
+  logStep('done', { opened: openedCount, notable: sessionHits.length, reason: stopReason });
+})().catch((err) => {
+  logStep('fatal', { name: err?.name || 'Error' });
+  process.exit(1);
+});
