@@ -1,6 +1,8 @@
-import { chromium } from 'playwright';
+import { chromium } from 'patchright';
 import dotenv from 'dotenv';
 import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
 dotenv.config();
 
@@ -119,17 +121,7 @@ function safePath(urlStr) {
 async function isCloudflareChallenge(page) {
   try {
     const title = (await page.title()).toLowerCase();
-    if (title.includes('just a moment') || title.includes('attention required')) {
-      return true;
-    }
-    return await page.evaluate(() => {
-      const html = document.documentElement?.innerHTML?.toLowerCase() || '';
-      return (
-        html.includes('challenges.cloudflare.com') ||
-        html.includes('cf-turnstile') ||
-        html.includes('cf-challenge')
-      );
-    });
+    return title.includes('just a moment') || title.includes('attention required');
   } catch {
     return false;
   }
@@ -150,31 +142,205 @@ async function readCounterFromDom(page) {
 
 async function getModalInfo(page) {
   try {
-    return await page.evaluate(() => {
+    const hasTurnstileFrame = page
+      .frames()
+      .some((f) => f.url().includes('challenges.cloudflare.com'));
+
+    const domInfo = await page.evaluate(() => {
+      const text = (document.body?.innerText || '').toLowerCase();
+      const hasVerifyText =
+        text.includes('vérification rapide') ||
+        text.includes('on vérifie que tu es bien humain') ||
+        text.includes('vérifiez que vous êtes humain');
+
       const dialog = document.querySelector('[role="dialog"], dialog[open]');
-      if (!dialog) return { open: false, text: '', isVerify: false };
-      const style = window.getComputedStyle(dialog);
-      if (style.display === 'none' || style.visibility === 'hidden') {
-        return { open: false, text: '', isVerify: false };
+      if (dialog) {
+        const style = window.getComputedStyle(dialog);
+        if (style.display !== 'none' && style.visibility !== 'hidden') {
+          const dText = (dialog.innerText || '').replace(/\s+/g, ' ').trim();
+          const lower = dText.toLowerCase();
+          const html = (dialog.innerHTML || '').toLowerCase();
+          const isVerify =
+            hasVerifyText ||
+            html.includes('turnstile') ||
+            html.includes('challenges.cloudflare.com') ||
+            lower.includes('humain') ||
+            lower.includes('human') ||
+            lower.includes('captcha') ||
+            lower.includes('vérif');
+          return { open: true, text: dText.slice(0, 160), isVerify };
+        }
       }
-      const text = (dialog.innerText || '').replace(/\s+/g, ' ').trim();
-      const lower = text.toLowerCase();
-      const html = (dialog.innerHTML || '').toLowerCase();
-      const isVerify =
-        html.includes('turnstile') ||
-        html.includes('hcaptcha') ||
-        html.includes('recaptcha') ||
-        html.includes('challenges.cloudflare.com') ||
-        lower.includes('humain') ||
-        lower.includes('human') ||
-        lower.includes('robot') ||
-        lower.includes('captcha') ||
-        lower.includes('vérif') ||
-        lower.includes('verif');
-      return { open: true, text: text.slice(0, 160), isVerify };
+
+      const turnstileInput = document.querySelector('input[name="cf-turnstile-response"]');
+      if (hasVerifyText || turnstileInput) {
+        return {
+          open: true,
+          text: 'Vérification rapide (Turnstile)',
+          isVerify: true
+        };
+      }
+
+      return { open: false, text: '', isVerify: false };
     });
+
+    if (hasTurnstileFrame) {
+      return {
+        open: true,
+        text: domInfo.text || 'Vérification rapide (Turnstile)',
+        isVerify: true
+      };
+    }
+    return domInfo;
   } catch {
     return { open: false, text: '', isVerify: false };
+  }
+}
+
+async function getTurnstileWidgetBox(page) {
+  const iframeLoc = page
+    .locator(
+      'iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[title*="Cloudflare" i]'
+    )
+    .first();
+  if (await iframeLoc.isVisible({ timeout: 1000 }).catch(() => false)) {
+    const box = await iframeLoc.boundingBox().catch(() => null);
+    if (box && box.width >= 100 && box.height >= 40) return box;
+  }
+
+  return await page
+    .evaluate(() => {
+      const input = document.querySelector('input[name="cf-turnstile-response"]');
+      if (input) {
+        let el = input.parentElement;
+        for (let depth = 0; depth < 4 && el; depth++) {
+          const r = el.getBoundingClientRect();
+          if (r.width >= 200 && r.width <= 420 && r.height >= 45 && r.height <= 110) {
+            return { x: r.x, y: r.y, width: r.width, height: r.height };
+          }
+          el = el.parentElement;
+        }
+      }
+
+      const candidates = Array.from(document.querySelectorAll('div, iframe'));
+      for (const el of candidates) {
+        const r = el.getBoundingClientRect();
+        if (r.width < 240 || r.width > 380 || r.height < 50 || r.height > 95) continue;
+        if (r.top < 80 || r.bottom > window.innerHeight - 40) continue;
+        const attrs = `${el.id || ''} ${el.className || ''}`.toLowerCase();
+        if (attrs.includes('turnstile') || el.querySelector('input[name="cf-turnstile-response"]')) {
+          return { x: r.x, y: r.y, width: r.width, height: r.height };
+        }
+      }
+
+      const verifyHeading = Array.from(document.querySelectorAll('h1, h2, h3, p, div')).find(
+        (el) => (el.textContent || '').trim().toLowerCase() === 'vérification rapide'
+      );
+      if (verifyHeading) {
+        let container = verifyHeading.parentElement;
+        for (let depth = 0; depth < 3 && container; depth++) {
+          const rC = container.getBoundingClientRect();
+          if (rC.height > 140) break;
+          container = container.parentElement;
+        }
+        if (container) {
+          const innerDivs = Array.from(container.querySelectorAll('div'));
+          for (const d of innerDivs) {
+            const r = d.getBoundingClientRect();
+            if (r.width >= 240 && r.width <= 360 && r.height >= 55 && r.height <= 85) {
+              return { x: r.x, y: r.y, width: r.width, height: r.height };
+            }
+          }
+        }
+      }
+
+      return null;
+    })
+    .catch(() => null);
+}
+
+async function solveTurnstileModal(page) {
+  let autoOpenData = null;
+  const onAutoOpen = async (res) => {
+    if (
+      res.url().includes('/api/packs/open') &&
+      res.request().method() === 'POST' &&
+      res.ok()
+    ) {
+      const data = await res.json().catch(() => null);
+      if (data && Array.isArray(data.cards)) autoOpenData = data;
+    }
+  };
+  page.on('response', onAutoOpen);
+
+  try {
+    let box = null;
+    const waitStart = Date.now();
+    while (Date.now() - waitStart < 10000) {
+      const info = await getModalInfo(page);
+      if (!info.open) {
+        logStep('turnstile', { status: 'already_closed' });
+        return { solved: true, autoOpenData };
+      }
+      box = await getTurnstileWidgetBox(page);
+      if (box) break;
+      await sleep(500);
+    }
+
+    if (!box) {
+      logStep('turnstile', { status: 'box_not_found' });
+      return { solved: false, autoOpenData };
+    }
+
+    await sleep(randInt(1800, 3200));
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const preCheck = await getModalInfo(page);
+      if (!preCheck.open || autoOpenData) {
+        logStep('turnstile', { attempt, status: 'auto_passed' });
+        return { solved: true, autoOpenData };
+      }
+
+      const freshBox = (await getTurnstileWidgetBox(page)) || box;
+      const startX = randInt(250, 900);
+      const startY = randInt(150, 550);
+      const targetX = freshBox.x + randInt(24, 34);
+      const targetY = freshBox.y + freshBox.height / 2 + randInt(-4, 4);
+
+      await page.mouse.move(startX, startY, { steps: randInt(5, 10) });
+      await sleep(randInt(150, 350));
+      await page.mouse.move(targetX, targetY, { steps: randInt(18, 32) });
+      await sleep(randInt(120, 280));
+      await page.mouse.down();
+      await sleep(randInt(65, 145));
+      await page.mouse.up();
+
+      logStep('turnstile', {
+        attempt,
+        status: 'clicked',
+        x: Math.round(targetX),
+        y: Math.round(targetY)
+      });
+
+      const pollStart = Date.now();
+      while (Date.now() - pollStart < 14000) {
+        await sleep(800);
+        if (autoOpenData) {
+          logStep('turnstile', { attempt, status: 'solved_auto_open' });
+          return { solved: true, autoOpenData };
+        }
+        const check = await getModalInfo(page);
+        if (!check.open) {
+          logStep('turnstile', { attempt, status: 'solved' });
+          return { solved: true, autoOpenData };
+        }
+      }
+    }
+
+    logStep('turnstile', { status: 'failed' });
+    return { solved: false, autoOpenData };
+  } finally {
+    page.off('response', onAutoOpen);
   }
 }
 
@@ -230,21 +396,8 @@ async function dismissBlockingModal(page) {
 async function inspectPageBlockers(page) {
   try {
     const modalInfo = await getModalInfo(page);
-    const captcha = await page.evaluate(() => {
-      const html = (document.documentElement?.innerHTML || '').toLowerCase();
-      const text = (document.body?.innerText || '').toLowerCase();
-      return (
-        html.includes('challenges.cloudflare.com') ||
-        html.includes('turnstile') ||
-        html.includes('hcaptcha') ||
-        html.includes('recaptcha') ||
-        text.includes('vérifier que vous êtes humain') ||
-        text.includes('vérification humaine') ||
-        text.includes('captcha')
-      );
-    });
     return {
-      captcha: captcha || modalInfo.isVerify,
+      captcha: modalInfo.isVerify,
       modal: modalInfo.open,
       modalText: modalInfo.text
     };
@@ -266,18 +419,18 @@ async function waitForPageReady(page, timeoutMs = 15000) {
   const openBtn = getOpenButton(page);
 
   while (Date.now() - start < timeoutMs) {
-    const path = safePath(page.url());
-    if (path.includes('/login') || path.includes('/auth')) {
-      return { status: 'login', path, counter: null, btnVisible: false };
+    const pathName = safePath(page.url());
+    if (pathName.includes('/login') || pathName.includes('/auth')) {
+      return { status: 'login', path: pathName, counter: null, btnVisible: false };
     }
     if (await isCloudflareChallenge(page)) {
-      return { status: 'cf', path, counter: null, btnVisible: false };
+      return { status: 'cf', path: pathName, counter: null, btnVisible: false };
     }
 
     const counter = await readCounterFromDom(page);
     const btnVisible = await openBtn.isVisible().catch(() => false);
     if (btnVisible || counter !== null) {
-      return { status: 'ready', path, counter, btnVisible };
+      return { status: 'ready', path: pathName, counter, btnVisible };
     }
     await sleep(500);
   }
@@ -453,11 +606,14 @@ async function updateGitHubSecret(b64Value) {
     origins: initialState?.origins?.length || 0
   });
 
-  const browser = await chromium.launch({
-    headless: true,
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wm-runner-'));
+  const context = await chromium.launchPersistentContext(profileDir, {
     channel: IS_CI ? 'chrome' : 'msedge',
-    ignoreDefaultArgs: ['--enable-automation'],
-    args: ['--disable-blink-features=AutomationControlled']
+    headless: false,
+    viewport: null,
+    locale: 'fr-FR',
+    timezoneId: 'Europe/Paris',
+    args: ['--window-size=1366,768']
   });
 
   let stopReason = 'completed';
@@ -465,18 +621,11 @@ async function updateGitHubSecret(b64Value) {
   const sessionHits = [];
 
   try {
-    const context = await browser.newContext({
-      ...(initialState ? { storageState: initialState } : {}),
-      locale: 'fr-FR',
-      timezoneId: 'Europe/Paris',
-      viewport: { width: 1366, height: 768 }
-    });
+    if (initialState?.cookies?.length) {
+      await context.addCookies(initialState.cookies);
+    }
 
-    await context.addInitScript(() => {
-      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-    });
-
-    const page = await context.newPage();
+    const page = context.pages()[0] || (await context.newPage());
     const targetUrl = new URL('/pulls', APP_URL).toString();
 
     const navResponse = await page
@@ -508,6 +657,8 @@ async function updateGitHubSecret(b64Value) {
       await sleep(randInt(1500, 3500));
 
       const maxLoops = 25;
+      const maxTurnstileTries = 3;
+      let turnstileTries = 0;
       let remaining = ready.counter;
 
       for (let i = 1; i <= maxLoops; i++) {
@@ -518,11 +669,40 @@ async function updateGitHubSecret(b64Value) {
 
         const modalCheck = await dismissBlockingModal(page);
         if (modalCheck.blocked) {
+          if (modalCheck.isVerify && turnstileTries < maxTurnstileTries) {
+            turnstileTries++;
+            const res = await solveTurnstileModal(page);
+            if (res.solved) {
+              if (res.autoOpenData) {
+                openedCount++;
+                if (typeof res.autoOpenData.packs_remaining === 'number') {
+                  remaining = res.autoOpenData.packs_remaining;
+                } else if (remaining !== null) {
+                  remaining = Math.max(0, remaining - 1);
+                }
+                const hits = extractNotableCards(res.autoOpenData);
+                sessionHits.push(...hits);
+                logStep('open', {
+                  idx: i,
+                  api: 200,
+                  via: 'turnstile_auto',
+                  cards: res.autoOpenData.cards.length,
+                  remaining: remaining === null ? '?' : remaining,
+                  notable: hits.length
+                });
+                await sleep(randInt(1800, 3200));
+                await dismissRevealOrReload(page, targetUrl);
+              }
+              await sleep(randInt(1500, 2800));
+              continue;
+            }
+          }
+
           stopReason = modalCheck.isVerify ? 'modal_verify' : 'modal_blocked';
           const preview = modalCheck.text ? ` — "${modalCheck.text}"` : '';
           await sendAlert(
             modalCheck.isVerify
-              ? `Vérification humaine demandée (${openedCount} paquet(s) ouvert(s))${preview}`
+              ? `Vérification Cloudflare impossible à passer auto (${openedCount} paquet(s) ouvert(s))${preview}`
               : `Pop-up bloquante impossible à fermer (${openedCount} paquet(s) ouvert(s))${preview}`
           );
           break;
@@ -567,8 +747,36 @@ async function updateGitHubSecret(b64Value) {
 
         if (!apiRes) {
           const blockers = await inspectPageBlockers(page);
-          const counterAfter = await readCounterFromDom(page);
+          if (blockers.captcha && turnstileTries < maxTurnstileTries) {
+            turnstileTries++;
+            const res = await solveTurnstileModal(page);
+            if (res.solved) {
+              if (res.autoOpenData) {
+                openedCount++;
+                if (typeof res.autoOpenData.packs_remaining === 'number') {
+                  remaining = res.autoOpenData.packs_remaining;
+                } else if (remaining !== null) {
+                  remaining = Math.max(0, remaining - 1);
+                }
+                const hits = extractNotableCards(res.autoOpenData);
+                sessionHits.push(...hits);
+                logStep('open', {
+                  idx: i,
+                  api: 200,
+                  via: 'turnstile_auto',
+                  cards: res.autoOpenData.cards.length,
+                  remaining: remaining === null ? '?' : remaining,
+                  notable: hits.length
+                });
+                await sleep(randInt(1800, 3200));
+                await dismissRevealOrReload(page, targetUrl);
+              }
+              await sleep(randInt(1500, 2800));
+              continue;
+            }
+          }
 
+          const counterAfter = await readCounterFromDom(page);
           logStep('open', {
             idx: i,
             api: 'timeout',
@@ -582,15 +790,11 @@ async function updateGitHubSecret(b64Value) {
 
           stopReason = blockers.captcha ? 'captcha_detected' : 'api_timeout';
           const preview = blockers.modalText ? ` — "${blockers.modalText}"` : '';
-          if (blockers.captcha) {
-            await sendAlert(
-              `Vérification humaine / captcha détecté sur la page (${openedCount} paquet(s) ouvert(s))${preview}`
-            );
-          } else {
-            await sendAlert(
-              `Ouverture bloquée sans réponse API (click=${clickStatus}, modal=${blockers.modal})${preview}`
-            );
-          }
+          await sendAlert(
+            blockers.captcha
+              ? `Vérification Cloudflare impossible à passer auto (${openedCount} paquet(s) ouvert(s))${preview}`
+              : `Ouverture bloquée sans réponse API (click=${clickStatus}, modal=${blockers.modal})${preview}`
+          );
           break;
         }
 
@@ -618,13 +822,46 @@ async function updateGitHubSecret(b64Value) {
             err: cleanErr
           });
 
+          if (
+            apiStatus === 403 &&
+            cleanErr.toLowerCase().includes('human_verification') &&
+            turnstileTries < maxTurnstileTries
+          ) {
+            turnstileTries++;
+            const res = await solveTurnstileModal(page);
+            if (res.solved) {
+              if (res.autoOpenData) {
+                openedCount++;
+                if (typeof res.autoOpenData.packs_remaining === 'number') {
+                  remaining = res.autoOpenData.packs_remaining;
+                } else if (remaining !== null) {
+                  remaining = Math.max(0, remaining - 1);
+                }
+                const hits = extractNotableCards(res.autoOpenData);
+                sessionHits.push(...hits);
+                logStep('open', {
+                  idx: i,
+                  api: 200,
+                  via: 'turnstile_auto',
+                  cards: res.autoOpenData.cards.length,
+                  remaining: remaining === null ? '?' : remaining,
+                  notable: hits.length
+                });
+                await sleep(randInt(1800, 3200));
+                await dismissRevealOrReload(page, targetUrl);
+              }
+              await sleep(randInt(1500, 2800));
+              continue;
+            }
+          }
+
           if (apiStatus === 401) {
             stopReason = 'api_auth_error';
             await sendAlert('Session expirée pendant le traitement : renouvellement nécessaire.');
           } else if (apiStatus === 403 && cleanErr.toLowerCase().includes('human_verification')) {
             stopReason = 'human_verification';
             await sendAlert(
-              `Pause anti-bot demandée (${openedCount} paquet(s) ouvert(s)). Nouvelle tentative au prochain créneau.`
+              `Vérification Cloudflare impossible à passer auto (${openedCount} paquet(s) ouvert(s)).`
             );
           } else if (apiStatus === 403) {
             stopReason = 'api_forbidden';
@@ -687,7 +924,8 @@ async function updateGitHubSecret(b64Value) {
       }
     }
   } finally {
-    await browser.close();
+    await context.close();
+    fs.rmSync(profileDir, { recursive: true, force: true });
   }
 
   logStep('done', { opened: openedCount, notable: sessionHits.length, reason: stopReason });
