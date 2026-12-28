@@ -47,6 +47,53 @@ async function sendAlert(content) {
   await sendWebhook({ content });
 }
 
+async function sendDebugScreenshot(page, clickPos, content) {
+  if (!NOTIFY_WEBHOOK) return;
+  try {
+    if (clickPos && typeof clickPos.x === 'number' && typeof clickPos.y === 'number') {
+      await page
+        .evaluate(({ x, y }) => {
+          const dot = document.createElement('div');
+          dot.id = '__wm_click_marker';
+          dot.style.cssText = `
+            position: fixed;
+            left: ${x - 8}px;
+            top: ${y - 8}px;
+            width: 16px;
+            height: 16px;
+            border-radius: 50%;
+            border: 3px solid #ef4444;
+            background: rgba(239, 68, 68, 0.35);
+            z-index: 2147483647;
+            pointer-events: none;
+            box-sizing: border-box;
+          `;
+          document.body.appendChild(dot);
+        }, clickPos)
+        .catch(() => {});
+    }
+
+    const png = await page.screenshot({ type: 'png' }).catch(() => null);
+
+    await page
+      .evaluate(() => {
+        document.getElementById('__wm_click_marker')?.remove();
+      })
+      .catch(() => {});
+
+    if (!png) return;
+
+    const form = new FormData();
+    form.append('payload_json', JSON.stringify({ content }));
+    form.append('files[0]', new Blob([png], { type: 'image/png' }), 'turnstile-debug.png');
+
+    const res = await fetch(NOTIFY_WEBHOOK, { method: 'POST', body: form });
+    if (!res.ok) logStep('notify_img_err', { http: res.status });
+  } catch {
+    logStep('notify_img_err', { http: 0 });
+  }
+}
+
 async function sendDropsSummary(hits, openedCount) {
   if (!hits.length) return;
 
@@ -205,21 +252,26 @@ async function getTurnstileWidgetBox(page) {
     .first();
   if (await iframeLoc.isVisible({ timeout: 1000 }).catch(() => false)) {
     const box = await iframeLoc.boundingBox().catch(() => null);
-    if (box && box.width >= 100 && box.height >= 40) return box;
+    if (box && box.width >= 100 && box.height >= 40) return { ...box, src: 'iframe' };
   }
 
   return await page
     .evaluate(() => {
       const input = document.querySelector('input[name="cf-turnstile-response"]');
       if (input) {
+        let fallback = null;
         let el = input.parentElement;
-        for (let depth = 0; depth < 4 && el; depth++) {
+        for (let depth = 0; depth < 5 && el; depth++) {
           const r = el.getBoundingClientRect();
-          if (r.width >= 200 && r.width <= 420 && r.height >= 45 && r.height <= 110) {
-            return { x: r.x, y: r.y, width: r.width, height: r.height };
+          if (r.width >= 260 && r.width <= 340 && r.height >= 55 && r.height <= 85) {
+            return { x: r.x, y: r.y, width: r.width, height: r.height, src: 'input_tight' };
+          }
+          if (!fallback && r.width >= 200 && r.width <= 420 && r.height >= 45 && r.height <= 110) {
+            fallback = { x: r.x, y: r.y, width: r.width, height: r.height, src: 'input_loose' };
           }
           el = el.parentElement;
         }
+        if (fallback) return fallback;
       }
 
       const candidates = Array.from(document.querySelectorAll('div, iframe'));
@@ -229,7 +281,7 @@ async function getTurnstileWidgetBox(page) {
         if (r.top < 80 || r.bottom > window.innerHeight - 40) continue;
         const attrs = `${el.id || ''} ${el.className || ''}`.toLowerCase();
         if (attrs.includes('turnstile') || el.querySelector('input[name="cf-turnstile-response"]')) {
-          return { x: r.x, y: r.y, width: r.width, height: r.height };
+          return { x: r.x, y: r.y, width: r.width, height: r.height, src: 'attr' };
         }
       }
 
@@ -248,7 +300,7 @@ async function getTurnstileWidgetBox(page) {
           for (const d of innerDivs) {
             const r = d.getBoundingClientRect();
             if (r.width >= 240 && r.width <= 360 && r.height >= 55 && r.height <= 85) {
-              return { x: r.x, y: r.y, width: r.width, height: r.height };
+              return { x: r.x, y: r.y, width: r.width, height: r.height, src: 'heading' };
             }
           }
         }
@@ -273,6 +325,9 @@ async function solveTurnstileModal(page) {
   };
   page.on('response', onAutoOpen);
 
+  let lastClick = null;
+  let lastBox = null;
+
   try {
     let box = null;
     const waitStart = Date.now();
@@ -289,6 +344,7 @@ async function solveTurnstileModal(page) {
 
     if (!box) {
       logStep('turnstile', { status: 'box_not_found' });
+      await sendDebugScreenshot(page, null, 'Debug Turnstile : boîte introuvable sur la page.');
       return { solved: false, autoOpenData };
     }
 
@@ -302,10 +358,13 @@ async function solveTurnstileModal(page) {
       }
 
       const freshBox = (await getTurnstileWidgetBox(page)) || box;
+      lastBox = freshBox;
+
       const startX = randInt(250, 900);
       const startY = randInt(150, 550);
       const targetX = freshBox.x + randInt(24, 34);
       const targetY = freshBox.y + freshBox.height / 2 + randInt(-4, 4);
+      lastClick = { x: targetX, y: targetY };
 
       await page.mouse.move(startX, startY, { steps: randInt(5, 10) });
       await sleep(randInt(150, 350));
@@ -318,6 +377,11 @@ async function solveTurnstileModal(page) {
       logStep('turnstile', {
         attempt,
         status: 'clicked',
+        src: freshBox.src || '?',
+        bx: Math.round(freshBox.x),
+        by: Math.round(freshBox.y),
+        bw: Math.round(freshBox.width),
+        bh: Math.round(freshBox.height),
         x: Math.round(targetX),
         y: Math.round(targetY)
       });
@@ -337,7 +401,25 @@ async function solveTurnstileModal(page) {
       }
     }
 
-    logStep('turnstile', { status: 'failed' });
+    const tokenLen = await page
+      .evaluate(
+        () => (document.querySelector('input[name="cf-turnstile-response"]')?.value || '').length
+      )
+      .catch(() => -1);
+
+    logStep('turnstile', { status: 'failed', tokenLen });
+    const boxDesc = lastBox
+      ? `${Math.round(lastBox.width)}x${Math.round(lastBox.height)} (${lastBox.src})`
+      : 'inconnue';
+    const clickDesc = lastClick
+      ? `x=${Math.round(lastClick.x)}, y=${Math.round(lastClick.y)}`
+      : 'aucun';
+    await sendDebugScreenshot(
+      page,
+      lastClick,
+      `Debug Turnstile — clic ${clickDesc}, boîte ${boxDesc}, tokenLen=${tokenLen}`
+    );
+
     return { solved: false, autoOpenData };
   } finally {
     page.off('response', onAutoOpen);
