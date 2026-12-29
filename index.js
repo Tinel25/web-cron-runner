@@ -16,7 +16,7 @@ const GITHUB_REPOSITORY = process.env.GITHUB_REPOSITORY?.trim();
 const SESSION_SECRET_NAME = process.env.SESSION_SECRET_NAME?.trim() || 'SESSION_STATE_B64';
 const ACCOUNT_LABEL = process.env.ACCOUNT_LABEL?.trim() || '';
 
-const MAX_PACKS_PER_RUN = 10;
+const MAX_PACKS_PER_RUN = Number(process.env.MAX_PACKS_PER_RUN) || 10;
 const PACK_COOLDOWN_MIN_MS = 12000;
 const PACK_COOLDOWN_MAX_MS = 22000;
 const NOTIFY_COMMON_SUMMARY = true;
@@ -447,7 +447,10 @@ async function solveTurnstileModal(page) {
       const targetY = freshBox.y + freshBox.height / 2 + randInt(-4, 4);
       lastClick = { x: targetX, y: targetY };
 
-      await page.mouse.click(targetX, targetY);
+      await page.mouse.move(targetX, targetY);
+      await sleep(randInt(120, 260));
+      await page.mouse.click(targetX, targetY, { delay: randInt(50, 110) });
+
       logStep('turnstile', {
         attempt,
         status: 'clicked',
@@ -815,6 +818,7 @@ async function updateGitHubSecret(b64Value) {
     headless: false,
     humanize: true,
     geoip: true,
+    screen: { minWidth: 1280, maxWidth: 1920, minHeight: 720, maxHeight: 1080 },
     exclude_addons: ['UBO']
   });
 
@@ -870,12 +874,21 @@ async function updateGitHubSecret(b64Value) {
     const ready = await waitForPageReady(page, 15000);
     remaining = ready.counter;
 
+    const dims = await page
+      .evaluate(() => ({
+        vp: `${window.innerWidth}x${window.innerHeight}`,
+        scr: `${window.screen.width}x${window.screen.height}`
+      }))
+      .catch(() => ({ vp: '?', scr: '?' }));
+
     logStep('ready', {
       http: navStatus,
       state: ready.status,
       path: ready.path,
       counter: ready.counter === null ? 'null' : ready.counter,
-      btn: ready.btnVisible
+      btn: ready.btnVisible,
+      vp: dims.vp,
+      scr: dims.scr
     });
 
     if (navStatus === 401 || ready.status === 'login') {
