@@ -10,7 +10,7 @@ concurrency:
 jobs:
   run-task:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       CI: 'true'
       APP_URL: ${{ secrets.APP_URL }}
@@ -30,10 +30,27 @@ jobs:
       - name: Install dependencies
         env:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
-        run: npm ci
+        run: npm install --no-audit --no-fund
 
-      - name: Ensure Xvfb is installed
-        run: command -v xvfb-run >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y xvfb)
+      - name: Cache Camoucat browser
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/camoucat
+            ~/.cache/camoucore
+          key: camoucat-browser-v1-${{ hashFiles('package.json') }}
+          restore-keys: |
+            camoucat-browser-v1-
+
+      - name: Install Firefox system dependencies & Xvfb
+        run: |
+          npx playwright-core install-deps firefox
+          command -v xvfb-run >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y xvfb)
+
+      - name: Fetch Camoucat browser
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx camoucat fetch
 
       - name: Run automation script
         run: xvfb-run -a --server-args="-screen 0 1366x768x24" node index.js
