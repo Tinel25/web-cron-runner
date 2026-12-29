@@ -278,11 +278,81 @@ async function getTurnstileWidgetBox(page) {
       'iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[title*="Cloudflare" i]'
     )
     .first();
-  if (await iframeLoc.isVisible({ timeout: 1000 }).catch(() => false)) {
+  if (await iframeLoc.isVisible({ timeout: 800 }).catch(() => false)) {
     const box = await iframeLoc.boundingBox().catch(() => null);
-    if (box && box.width >= 100 && box.height >= 40) return box;
+    if (box && box.width >= 100 && box.height >= 40) return { ...box, src: 'iframe' };
   }
-  return null;
+
+  return await page
+    .evaluate(() => {
+      const input = document.querySelector('input[name="cf-turnstile-response"]');
+      if (input) {
+        let el = input.parentElement;
+        for (let depth = 0; depth < 5 && el; depth++) {
+          const r = el.getBoundingClientRect();
+          if (r.width >= 240 && r.width <= 360 && r.height >= 50 && r.height <= 95) {
+            return { x: r.x, y: r.y, width: r.width, height: r.height, src: 'input_parent' };
+          }
+          for (const child of el.children) {
+            const rc = child.getBoundingClientRect();
+            if (rc.width >= 240 && rc.width <= 360 && rc.height >= 50 && rc.height <= 95) {
+              return { x: rc.x, y: rc.y, width: rc.width, height: rc.height, src: 'input_sibling' };
+            }
+          }
+          el = el.parentElement;
+        }
+      }
+
+      const heading = Array.from(document.querySelectorAll('h1, h2, h3, h4, p, div')).find((el) => {
+        const t = (el.textContent || '').trim().toLowerCase();
+        return t === 'vérification rapide' || t === 'quick verification';
+      });
+
+      let modal = document.querySelector('[role="dialog"], dialog[open]');
+      if (!modal && heading) {
+        let p = heading.parentElement;
+        for (let d = 0; d < 5 && p; d++) {
+          const r = p.getBoundingClientRect();
+          if (r.width >= 300 && r.width <= 600 && r.height >= 160 && r.height <= 450) {
+            modal = p;
+            break;
+          }
+          p = p.parentElement;
+        }
+      }
+
+      if (modal) {
+        const divs = Array.from(modal.querySelectorAll('div, iframe'));
+        for (const d of divs) {
+          const r = d.getBoundingClientRect();
+          if (r.width >= 250 && r.width <= 350 && r.height >= 55 && r.height <= 85) {
+            return { x: r.x, y: r.y, width: r.width, height: r.height, src: 'modal_div' };
+          }
+        }
+
+        const mr = modal.getBoundingClientRect();
+        const cancelBtn = Array.from(modal.querySelectorAll('button')).find((b) => {
+          const t = (b.textContent || '').trim().toLowerCase();
+          return t === 'annuler' || t === 'cancel';
+        });
+        const topRef = heading ? heading.getBoundingClientRect().bottom + 32 : mr.top + 85;
+        const botRef = cancelBtn ? cancelBtn.getBoundingClientRect().top - 8 : mr.bottom - 50;
+        if (botRef > topRef + 30) {
+          const h = 65;
+          const w = 300;
+          return {
+            x: mr.left + (mr.width - w) / 2,
+            y: (topRef + botRef) / 2 - h / 2,
+            width: w,
+            height: h,
+            src: 'modal_geom'
+          };
+        }
+      }
+
+      return null;
+    })
+    .catch(() => null);
 }
 
 async function solveTurnstileModal(page) {
@@ -300,12 +370,12 @@ async function solveTurnstileModal(page) {
   page.on('response', onAutoOpen);
 
   let lastClick = null;
+  let lastBox = null;
 
   try {
-    // Phase 1 : laisser le temps à Cloudflare de valider en mode invisible (~8 s max)
     const passiveStart = Date.now();
     let box = null;
-    while (Date.now() - passiveStart < 8000) {
+    while (Date.now() - passiveStart < 7000) {
       if (autoOpenData) {
         logStep('turnstile', { status: 'invisible_auto_open' });
         return { solved: true, autoOpenData };
@@ -320,9 +390,8 @@ async function solveTurnstileModal(page) {
     }
 
     if (!box) {
-      // Peut encore être en chargement invisible : on attend jusqu'à 12 s de plus
       const extraStart = Date.now();
-      while (Date.now() - extraStart < 12000) {
+      while (Date.now() - extraStart < 8000) {
         if (autoOpenData) {
           logStep('turnstile', { status: 'invisible_auto_open_late' });
           return { solved: true, autoOpenData };
@@ -334,17 +403,16 @@ async function solveTurnstileModal(page) {
         }
         box = await getTurnstileWidgetBox(page);
         if (box) break;
-        await sleep(800);
+        await sleep(700);
       }
     }
 
     if (!box) {
       logStep('turnstile', { status: 'box_not_found' });
-      await sendDebugScreenshot(page, null, 'Debug Camoucat : modale restée ouverte sans iframe.');
+      await sendDebugScreenshot(page, null, 'Debug Camoucat : boîte introuvable.');
       return { solved: false, autoOpenData };
     }
 
-    // Phase 2 : si la case interactive est affichée, clic humanisé par Camoucat
     for (let attempt = 1; attempt <= 2; attempt++) {
       const preCheck = await getModalInfo(page);
       if (!preCheck.open || autoOpenData) {
@@ -353,6 +421,7 @@ async function solveTurnstileModal(page) {
       }
 
       const freshBox = (await getTurnstileWidgetBox(page)) || box;
+      lastBox = freshBox;
       const targetX = freshBox.x + randInt(24, 34);
       const targetY = freshBox.y + freshBox.height / 2 + randInt(-4, 4);
       lastClick = { x: targetX, y: targetY };
@@ -361,6 +430,11 @@ async function solveTurnstileModal(page) {
       logStep('turnstile', {
         attempt,
         status: 'clicked',
+        src: freshBox.src || '?',
+        bx: Math.round(freshBox.x),
+        by: Math.round(freshBox.y),
+        bw: Math.round(freshBox.width),
+        bh: Math.round(freshBox.height),
         x: Math.round(targetX),
         y: Math.round(targetY)
       });
@@ -387,10 +461,13 @@ async function solveTurnstileModal(page) {
       .catch(() => -1);
 
     logStep('turnstile', { status: 'failed', tokenLen });
+    const boxDesc = lastBox
+      ? `${Math.round(lastBox.width)}x${Math.round(lastBox.height)} (${lastBox.src})`
+      : 'inconnue';
     await sendDebugScreenshot(
       page,
       lastClick,
-      `Debug Camoucat — Turnstile bloqué (tokenLen=${tokenLen})`
+      `Debug Camoucat — clic x=${Math.round(lastClick?.x || 0)}, y=${Math.round(lastClick?.y || 0)}, boîte ${boxDesc}, tokenLen=${tokenLen}`
     );
     return { solved: false, autoOpenData };
   } finally {
