@@ -65,7 +65,7 @@ jobs:
         run: npx camoucat fetch
 
       - name: Run automation script
-        run: xvfb-run -a --server-args="-screen 0 1366x768x24" node index.js
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" node index.js
 
   run-frere:
     if: ${{ inputs.account == '' || inputs.account == 'all' || inputs.account == 'frere' }}
@@ -114,4 +114,4 @@ jobs:
         run: npx camoucat fetch
 
       - name: Run automation script
-        run: xvfb-run -a --server-args="-screen 0 1366x768x24" node index.js
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" node index.js
