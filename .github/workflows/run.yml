@@ -13,105 +13,63 @@ on:
           - moi
           - frere
 
-concurrency:
-  group: web-cron-runner
-  cancel-in-progress: false
-
 jobs:
   run-moi:
-    if: ${{ inputs.account == '' || inputs.account == 'all' || inputs.account == 'moi' }}
+    if: \${{ !inputs.account || inputs.account == 'all' || inputs.account == 'moi' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      CI: 'true'
-      APP_URL: ${{ secrets.APP_URL }}
-      SESSION_STATE_B64: ${{ secrets.SESSION_STATE_B64 }}
-      SESSION_SECRET_NAME: SESSION_STATE_B64
-      ACCOUNT_LABEL: ''
-      NOTIFY_WEBHOOK: ${{ secrets.NOTIFY_WEBHOOK }}
-      SESSION_GH_TOKEN: ${{ secrets.SESSION_GH_TOKEN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: 22
 
       - name: Install dependencies
-        env:
-          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
-        run: npm install --no-audit --no-fund
-
-      - name: Cache Camoucat browser
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/camoucat
-            ~/.cache/camoucore
-          key: camoucat-browser-v1-${{ hashFiles('package.json') }}
-          restore-keys: |
-            camoucat-browser-v1-
-
-      - name: Install Firefox system dependencies & Xvfb
         run: |
-          npx playwright-core install-deps firefox
-          command -v xvfb-run >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y xvfb)
-
-      - name: Fetch Camoucat browser
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx camoucat fetch
+          npm install
+          npm install --no-save libsodium-wrappers
+          command -v xvfb-run >/dev/null || (sudo apt-get update && sudo apt-get install -y xvfb)
 
       - name: Run automation script
-        run: xvfb-run -a --server-args="-screen 0 1366x768x24" node index.js
+        env:
+          CI: 'true'
+          APP_URL: \${{ secrets.APP_URL }}
+          SESSION_STATE_B64: \${{ secrets.SESSION_STATE_B64 }}
+          SESSION_SECRET_NAME: SESSION_STATE_B64
+          SESSION_GH_TOKEN: \${{ secrets.SESSION_GH_TOKEN }}
+          NOTIFY_WEBHOOK: \${{ secrets.NOTIFY_WEBHOOK }}
+          ACCOUNT_LABEL: ''
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" node index.js
 
   run-frere:
-    if: ${{ inputs.account == '' || inputs.account == 'all' || inputs.account == 'frere' }}
+    if: \${{ !inputs.account || inputs.account == 'all' || inputs.account == 'frere' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      CI: 'true'
-      APP_URL: ${{ secrets.APP_URL }}
-      SESSION_STATE_B64: ${{ secrets.SESSION_STATE_B64_FRERE }}
-      SESSION_SECRET_NAME: SESSION_STATE_B64_FRERE
-      ACCOUNT_LABEL: 'Frère'
-      NOTIFY_WEBHOOK: ${{ secrets.NOTIFY_WEBHOOK_FRERE || secrets.NOTIFY_WEBHOOK }}
-      SESSION_GH_TOKEN: ${{ secrets.SESSION_GH_TOKEN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: 22
 
       - name: Install dependencies
-        env:
-          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
-        run: npm install --no-audit --no-fund
-
-      - name: Cache Camoucat browser
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/camoucat
-            ~/.cache/camoucore
-          key: camoucat-browser-v1-${{ hashFiles('package.json') }}
-          restore-keys: |
-            camoucat-browser-v1-
-
-      - name: Install Firefox system dependencies & Xvfb
         run: |
-          npx playwright-core install-deps firefox
-          command -v xvfb-run >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y xvfb)
-
-      - name: Fetch Camoucat browser
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx camoucat fetch
+          npm install
+          npm install --no-save libsodium-wrappers
+          command -v xvfb-run >/dev/null || (sudo apt-get update && sudo apt-get install -y xvfb)
 
       - name: Run automation script
-        run: xvfb-run -a --server-args="-screen 0 1366x768x24" node index.js
+        env:
+          CI: 'true'
+          APP_URL: \${{ secrets.APP_URL }}
+          SESSION_STATE_B64: \${{ secrets.SESSION_STATE_B64_FRERE }}
+          SESSION_SECRET_NAME: SESSION_STATE_B64_FRERE
+          SESSION_GH_TOKEN: \${{ secrets.SESSION_GH_TOKEN }}
+          NOTIFY_WEBHOOK: \${{ secrets.NOTIFY_WEBHOOK_FRERE }}
+          ACCOUNT_LABEL: ''
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" node index.js
