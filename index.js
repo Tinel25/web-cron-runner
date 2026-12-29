@@ -13,11 +13,13 @@ const IS_CI = process.env.CI === 'true';
 const SESSION_STATE_B64 = process.env.SESSION_STATE_B64?.trim();
 const SESSION_GH_TOKEN = process.env.SESSION_GH_TOKEN?.trim();
 const GITHUB_REPOSITORY = process.env.GITHUB_REPOSITORY?.trim();
+const SESSION_SECRET_NAME = process.env.SESSION_SECRET_NAME?.trim() || 'SESSION_STATE_B64';
+const ACCOUNT_LABEL = process.env.ACCOUNT_LABEL?.trim() || '';
 
 const MAX_PACKS_PER_RUN = 10;
 const PACK_COOLDOWN_MIN_MS = 12000;
 const PACK_COOLDOWN_MAX_MS = 22000;
-const NOTIFY_COMMON_SUMMARY = true; // Passe à false pour ne recevoir sur Discord que les SR/UR/L
+const NOTIFY_COMMON_SUMMARY = true;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const randInt = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
@@ -27,6 +29,10 @@ const RARITY_META = {
   UR: { order: 2, emoji: '🟧', label: 'UR', color: 0xf97316 },
   SR: { order: 3, emoji: '🩷', label: 'SR', color: 0xec4899 }
 };
+
+function withPrefix(text) {
+  return ACCOUNT_LABEL ? `[${ACCOUNT_LABEL}] ${text}` : text;
+}
 
 function logStep(step, fields = {}) {
   const parts = Object.entries(fields)
@@ -50,7 +56,7 @@ async function sendWebhook(payload) {
 }
 
 async function sendAlert(content) {
-  await sendWebhook({ content });
+  await sendWebhook({ content: withPrefix(content) });
 }
 
 async function sendDebugScreenshot(page, clickPos, content) {
@@ -90,7 +96,7 @@ async function sendDebugScreenshot(page, clickPos, content) {
     if (!png) return;
 
     const form = new FormData();
-    form.append('payload_json', JSON.stringify({ content }));
+    form.append('payload_json', JSON.stringify({ content: withPrefix(content) }));
     form.append('files[0]', new Blob([png], { type: 'image/png' }), 'camoucat-debug.png');
 
     const res = await fetch(NOTIFY_WEBHOOK, { method: 'POST', body: form });
@@ -133,7 +139,7 @@ async function sendDropsSummary(hits, openedCount, remaining, rarityCounts, unex
     await sendWebhook({
       embeds: [
         {
-          title: `Tirages notables (${sorted.length})`,
+          title: withPrefix(`Tirages notables (${sorted.length})`),
           description,
           color: bestColor,
           footer: { text: `${openedCount} paquet(s) ouvert(s) • reste ${remText}` },
@@ -683,7 +689,7 @@ async function dismissRevealOrReload(page, targetUrl) {
 
 async function updateGitHubSecret(b64Value) {
   if (!IS_CI || !SESSION_GH_TOKEN || !GITHUB_REPOSITORY) {
-    logStep('session_sync', { status: 'skipped' });
+    logStep('session_sync', { secret: SESSION_SECRET_NAME, status: 'skipped' });
     return;
   }
 
@@ -699,7 +705,11 @@ async function updateGitHubSecret(b64Value) {
       sodium = mod.default || mod;
       await sodium.ready;
     } catch (err2) {
-      logStep('session_sync', { status: 'pkg_err', code: err2?.code || err?.code || 'unknown' });
+      logStep('session_sync', {
+        secret: SESSION_SECRET_NAME,
+        status: 'pkg_err',
+        code: err2?.code || err?.code || 'unknown'
+      });
       return;
     }
   }
@@ -717,7 +727,7 @@ async function updateGitHubSecret(b64Value) {
       { headers }
     );
     if (!keyRes.ok) {
-      logStep('session_sync', { status: `key_err_${keyRes.status}` });
+      logStep('session_sync', { secret: SESSION_SECRET_NAME, status: `key_err_${keyRes.status}` });
       return;
     }
 
@@ -728,16 +738,19 @@ async function updateGitHubSecret(b64Value) {
     const encrypted_value = sodium.to_base64(encBytes, sodium.base64_variants.ORIGINAL);
 
     const putRes = await fetch(
-      `https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/secrets/SESSION_STATE_B64`,
+      `https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/secrets/${SESSION_SECRET_NAME}`,
       {
         method: 'PUT',
         headers,
         body: JSON.stringify({ encrypted_value, key_id })
       }
     );
-    logStep('session_sync', { status: putRes.ok ? 'ok' : `put_err_${putRes.status}` });
+    logStep('session_sync', {
+      secret: SESSION_SECRET_NAME,
+      status: putRes.ok ? 'ok' : `put_err_${putRes.status}`
+    });
   } catch {
-    logStep('session_sync', { status: 'exception' });
+    logStep('session_sync', { secret: SESSION_SECRET_NAME, status: 'exception' });
   }
 }
 
@@ -750,13 +763,13 @@ async function updateGitHubSecret(b64Value) {
   let rawState = null;
   if (IS_CI) {
     if (!SESSION_STATE_B64) {
-      logStep('error', { reason: 'missing_session_secret' });
+      logStep('error', { reason: 'missing_session_secret', secret: SESSION_SECRET_NAME });
       process.exit(1);
     }
     try {
       rawState = JSON.parse(Buffer.from(SESSION_STATE_B64, 'base64').toString('utf8'));
     } catch {
-      logStep('error', { reason: 'invalid_session_b64' });
+      logStep('error', { reason: 'invalid_session_b64', secret: SESSION_SECRET_NAME });
       process.exit(1);
     }
   } else if (fs.existsSync('session.json')) {
@@ -773,6 +786,7 @@ async function updateGitHubSecret(b64Value) {
 
   logStep('init', {
     engine: 'camoucat',
+    account: ACCOUNT_LABEL || 'default',
     ci: IS_CI,
     cookies: initialState?.cookies?.length || 0,
     origins: initialState?.origins?.length || 0,
@@ -1055,7 +1069,7 @@ async function updateGitHubSecret(b64Value) {
         const newB64 = Buffer.from(JSON.stringify(updatedState), 'utf8').toString('base64');
         await updateGitHubSecret(newB64);
       } else {
-        logStep('session_sync', { status: 'unchanged' });
+        logStep('session_sync', { secret: SESSION_SECRET_NAME, status: 'unchanged' });
       }
     }
   } finally {
