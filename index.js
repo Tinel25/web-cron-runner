@@ -1,6 +1,7 @@
 import { Camoucat } from 'camoucat';
 import dotenv from 'dotenv';
 import fs from 'fs';
+import { createRequire } from 'module';
 import os from 'os';
 import path from 'path';
 
@@ -16,7 +17,7 @@ const GITHUB_REPOSITORY = process.env.GITHUB_REPOSITORY?.trim();
 const MAX_PACKS_PER_RUN = 10;
 const PACK_COOLDOWN_MIN_MS = 12000;
 const PACK_COOLDOWN_MAX_MS = 22000;
-const NOTIFY_COMMON_SUMMARY = true;
+const NOTIFY_COMMON_SUMMARY = true; // Passe à false pour ne recevoir sur Discord que les SR/UR/L
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const randInt = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
@@ -688,12 +689,19 @@ async function updateGitHubSecret(b64Value) {
 
   let sodium;
   try {
-    const mod = await import('libsodium-wrappers');
+    const require = createRequire(import.meta.url);
+    const mod = require('libsodium-wrappers');
     sodium = mod.default || mod;
     await sodium.ready;
-  } catch {
-    logStep('session_sync', { status: 'missing_pkg' });
-    return;
+  } catch (err) {
+    try {
+      const mod = await import('libsodium-wrappers');
+      sodium = mod.default || mod;
+      await sodium.ready;
+    } catch (err2) {
+      logStep('session_sync', { status: 'pkg_err', code: err2?.code || err?.code || 'unknown' });
+      return;
+    }
   }
 
   const headers = {
