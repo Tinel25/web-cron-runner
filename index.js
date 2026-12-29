@@ -443,8 +443,8 @@ async function solveTurnstileModal(page) {
 
       const freshBox = (await getTurnstileWidgetBox(page)) || box;
       lastBox = freshBox;
-      const targetX = freshBox.x + randInt(22, 30);
-      const targetY = freshBox.y + randInt(29, 35);
+      const targetX = freshBox.x + randInt(24, 34);
+      const targetY = freshBox.y + freshBox.height / 2 + randInt(-4, 4);
       lastClick = { x: targetX, y: targetY };
 
       await page.mouse.click(targetX, targetY);
@@ -815,7 +815,6 @@ async function updateGitHubSecret(b64Value) {
     headless: false,
     humanize: true,
     geoip: true,
-    canvas_noise: false,
     exclude_addons: ['UBO']
   });
 
