@@ -1,4 +1,4 @@
-import { chromium } from 'patchright';
+import { Camoucat } from 'camoucat';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import os from 'os';
@@ -13,11 +13,10 @@ const SESSION_STATE_B64 = process.env.SESSION_STATE_B64?.trim();
 const SESSION_GH_TOKEN = process.env.SESSION_GH_TOKEN?.trim();
 const GITHUB_REPOSITORY = process.env.GITHUB_REPOSITORY?.trim();
 
-// Mode anti-rafale : 3 paquets max par run (à coupler avec un cron toutes les 30 min)
-const MAX_PACKS_PER_RUN = 3;
-const PACK_COOLDOWN_MIN_MS = 25000;
-const PACK_COOLDOWN_MAX_MS = 45000;
-const NOTIFY_COMMON_SUMMARY = true; // Passer à false une fois vérifié pour n'avoir que SR/UR/L
+const MAX_PACKS_PER_RUN = 10;
+const PACK_COOLDOWN_MIN_MS = 12000;
+const PACK_COOLDOWN_MAX_MS = 22000;
+const NOTIFY_COMMON_SUMMARY = true;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const randInt = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
@@ -51,6 +50,53 @@ async function sendWebhook(payload) {
 
 async function sendAlert(content) {
   await sendWebhook({ content });
+}
+
+async function sendDebugScreenshot(page, clickPos, content) {
+  if (!NOTIFY_WEBHOOK) return;
+  try {
+    if (clickPos && typeof clickPos.x === 'number' && typeof clickPos.y === 'number') {
+      await page
+        .evaluate(({ x, y }) => {
+          const dot = document.createElement('div');
+          dot.id = '__wm_click_marker';
+          dot.style.cssText = `
+            position: fixed;
+            left: ${x - 8}px;
+            top: ${y - 8}px;
+            width: 16px;
+            height: 16px;
+            border-radius: 50%;
+            border: 3px solid #ef4444;
+            background: rgba(239, 68, 68, 0.35);
+            z-index: 2147483647;
+            pointer-events: none;
+            box-sizing: border-box;
+          `;
+          document.body.appendChild(dot);
+        }, clickPos)
+        .catch(() => {});
+    }
+
+    const png = await page.screenshot({ type: 'png' }).catch(() => null);
+
+    await page
+      .evaluate(() => {
+        document.getElementById('__wm_click_marker')?.remove();
+      })
+      .catch(() => {});
+
+    if (!png) return;
+
+    const form = new FormData();
+    form.append('payload_json', JSON.stringify({ content }));
+    form.append('files[0]', new Blob([png], { type: 'image/png' }), 'camoucat-debug.png');
+
+    const res = await fetch(NOTIFY_WEBHOOK, { method: 'POST', body: form });
+    if (!res.ok) logStep('notify_img_err', { http: res.status });
+  } catch {
+    logStep('notify_img_err', { http: 0 });
+  }
 }
 
 function formatRarityCounts(counts) {
@@ -161,7 +207,7 @@ async function readCounterFromDom(page) {
   try {
     return await page.evaluate(() => {
       const text = document.body?.innerText || '';
-      const match = text.match(/(\d+)\s*\/\s*(\d+)\s*paquets?\s+disponibles?/i);
+      const match = text.match(/(\d+)\s*\/\s*(\d+)\s*(?:paquets?|packs?)\s+(?:disponibles?|available)/i);
       if (match) return parseInt(match[1], 10);
       return null;
     });
@@ -180,8 +226,10 @@ async function getModalInfo(page) {
       const text = (document.body?.innerText || '').toLowerCase();
       const hasVerifyText =
         text.includes('vérification rapide') ||
+        text.includes('quick verification') ||
         text.includes('on vérifie que tu es bien humain') ||
-        text.includes('vérifiez que vous êtes humain');
+        text.includes('vérifiez que vous êtes humain') ||
+        text.includes('verify you are human');
 
       const dialog = document.querySelector('[role="dialog"], dialog[open]');
       if (dialog) {
@@ -197,7 +245,8 @@ async function getModalInfo(page) {
             lower.includes('humain') ||
             lower.includes('human') ||
             lower.includes('captcha') ||
-            lower.includes('vérif');
+            lower.includes('vérif') ||
+            lower.includes('verif');
           return { open: true, text: dText.slice(0, 160), isVerify };
         }
       }
@@ -250,27 +299,52 @@ async function solveTurnstileModal(page) {
   };
   page.on('response', onAutoOpen);
 
+  let lastClick = null;
+
   try {
+    // Phase 1 : laisser le temps à Cloudflare de valider en mode invisible (~8 s max)
+    const passiveStart = Date.now();
     let box = null;
-    const waitStart = Date.now();
-    while (Date.now() - waitStart < 10000) {
-      const info = await getModalInfo(page);
-      if (!info.open) {
-        logStep('turnstile', { status: 'already_closed' });
+    while (Date.now() - passiveStart < 8000) {
+      if (autoOpenData) {
+        logStep('turnstile', { status: 'invisible_auto_open' });
         return { solved: true, autoOpenData };
       }
-      box = await getTurnstileWidgetBox(page);
-      if (box) break;
-      await sleep(500);
+      const info = await getModalInfo(page);
+      if (!info.open) {
+        logStep('turnstile', { status: 'invisible_passed' });
+        return { solved: true, autoOpenData };
+      }
+      if (!box) box = await getTurnstileWidgetBox(page);
+      await sleep(700);
+    }
+
+    if (!box) {
+      // Peut encore être en chargement invisible : on attend jusqu'à 12 s de plus
+      const extraStart = Date.now();
+      while (Date.now() - extraStart < 12000) {
+        if (autoOpenData) {
+          logStep('turnstile', { status: 'invisible_auto_open_late' });
+          return { solved: true, autoOpenData };
+        }
+        const info = await getModalInfo(page);
+        if (!info.open) {
+          logStep('turnstile', { status: 'invisible_passed_late' });
+          return { solved: true, autoOpenData };
+        }
+        box = await getTurnstileWidgetBox(page);
+        if (box) break;
+        await sleep(800);
+      }
     }
 
     if (!box) {
       logStep('turnstile', { status: 'box_not_found' });
+      await sendDebugScreenshot(page, null, 'Debug Camoucat : modale restée ouverte sans iframe.');
       return { solved: false, autoOpenData };
     }
 
-    await sleep(randInt(1800, 3200));
-
+    // Phase 2 : si la case interactive est affichée, clic humanisé par Camoucat
     for (let attempt = 1; attempt <= 2; attempt++) {
       const preCheck = await getModalInfo(page);
       if (!preCheck.open || autoOpenData) {
@@ -281,19 +355,18 @@ async function solveTurnstileModal(page) {
       const freshBox = (await getTurnstileWidgetBox(page)) || box;
       const targetX = freshBox.x + randInt(24, 34);
       const targetY = freshBox.y + freshBox.height / 2 + randInt(-4, 4);
+      lastClick = { x: targetX, y: targetY };
 
-      await page.mouse.move(randInt(250, 900), randInt(150, 550), { steps: randInt(5, 10) });
-      await sleep(randInt(150, 350));
-      await page.mouse.move(targetX, targetY, { steps: randInt(18, 32) });
-      await sleep(randInt(120, 280));
-      await page.mouse.down();
-      await sleep(randInt(65, 145));
-      await page.mouse.up();
-
-      logStep('turnstile', { attempt, status: 'clicked' });
+      await page.mouse.click(targetX, targetY);
+      logStep('turnstile', {
+        attempt,
+        status: 'clicked',
+        x: Math.round(targetX),
+        y: Math.round(targetY)
+      });
 
       const pollStart = Date.now();
-      while (Date.now() - pollStart < 12000) {
+      while (Date.now() - pollStart < 15000) {
         await sleep(800);
         if (autoOpenData) {
           logStep('turnstile', { attempt, status: 'solved_auto_open' });
@@ -307,7 +380,18 @@ async function solveTurnstileModal(page) {
       }
     }
 
-    logStep('turnstile', { status: 'failed' });
+    const tokenLen = await page
+      .evaluate(
+        () => (document.querySelector('input[name="cf-turnstile-response"]')?.value || '').length
+      )
+      .catch(() => -1);
+
+    logStep('turnstile', { status: 'failed', tokenLen });
+    await sendDebugScreenshot(
+      page,
+      lastClick,
+      `Debug Camoucat — Turnstile bloqué (tokenLen=${tokenLen})`
+    );
     return { solved: false, autoOpenData };
   } finally {
     page.off('response', onAutoOpen);
@@ -329,13 +413,20 @@ async function dismissBlockingModal(page) {
       .locator(
         [
           'button:has-text("Compris")',
+          'button:has-text("Got it")',
           'button:has-text("Fermer")',
+          'button:has-text("Close")',
           'button:has-text("Continuer")',
+          'button:has-text("Continue")',
           'button:has-text("OK")',
           'button:has-text("Accepter")',
+          'button:has-text("Accept")',
           'button:has-text("Passer")',
+          'button:has-text("Skip")',
           'button:has-text("Plus tard")',
+          'button:has-text("Later")',
           'button:has-text("Récupérer")',
+          'button:has-text("Claim")',
           'button[aria-label*="Fermer" i]',
           'button[aria-label*="Close" i]',
           'button:has-text("×")',
@@ -362,7 +453,14 @@ async function dismissBlockingModal(page) {
 function getOpenButton(page) {
   return page
     .locator(
-      'button:has(img[alt*="Ouvrir"]), button:has-text("Ouvrir"), [role="button"]:has-text("Ouvrir")'
+      [
+        'button:has(img[alt*="Ouvrir" i])',
+        'button:has(img[alt*="Open" i])',
+        'button:has-text("Ouvrir")',
+        'button:has-text("Open")',
+        '[role="button"]:has-text("Ouvrir")',
+        '[role="button"]:has-text("Open")'
+      ].join(', ')
     )
     .first();
 }
@@ -466,7 +564,14 @@ function parsePackData(apiData) {
 
 async function dismissRevealOrReload(page, targetUrl) {
   const revealBtn = page
-    .locator('button:has-text("Tout révéler"), [role="button"]:has-text("Tout révéler")')
+    .locator(
+      [
+        'button:has-text("Tout révéler")',
+        'button:has-text("Reveal all")',
+        '[role="button"]:has-text("Tout révéler")',
+        '[role="button"]:has-text("Reveal all")'
+      ].join(', ')
+    )
     .first();
   if (await revealBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
     await revealBtn.click().catch(() => {});
@@ -475,7 +580,15 @@ async function dismissRevealOrReload(page, targetUrl) {
 
   const closeBtn = page
     .locator(
-      'button:has-text("Fermer"), button:has-text("Continuer"), button:has-text("Retour"), [role="button"]:has-text("Fermer")'
+      [
+        'button:has-text("Fermer")',
+        'button:has-text("Close")',
+        'button:has-text("Continuer")',
+        'button:has-text("Continue")',
+        'button:has-text("Retour")',
+        'button:has-text("Back")',
+        '[role="button"]:has-text("Fermer")'
+      ].join(', ')
     )
     .first();
   if (await closeBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
@@ -574,20 +687,21 @@ async function updateGitHubSecret(b64Value) {
   const initialStateSerialized = JSON.stringify(initialState || {});
 
   logStep('init', {
+    engine: 'camoucat',
     ci: IS_CI,
     cookies: initialState?.cookies?.length || 0,
     origins: initialState?.origins?.length || 0,
     maxPerRun: MAX_PACKS_PER_RUN
   });
 
-  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wm-runner-'));
-  const context = await chromium.launchPersistentContext(profileDir, {
-    channel: IS_CI ? 'chrome' : 'msedge',
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wm-camou-'));
+  const context = await Camoucat({
+    persistent_context: true,
+    user_data_dir: profileDir,
     headless: false,
-    viewport: null,
-    locale: 'fr-FR',
-    timezoneId: 'Europe/Paris',
-    args: ['--window-size=1366,768']
+    humanize: true,
+    geoip: true,
+    exclude_addons: ['UBO']
   });
 
   let stopReason = 'completed';
@@ -661,7 +775,7 @@ async function updateGitHubSecret(b64Value) {
     } else if (!ready.btnVisible) {
       stopReason = 'button_not_found';
     } else {
-      await sleep(randInt(2000, 4500));
+      await sleep(randInt(2000, 4000));
 
       const maxLoops = MAX_PACKS_PER_RUN + 3;
       const maxTurnstileTries = 2;
@@ -700,7 +814,7 @@ async function updateGitHubSecret(b64Value) {
           stopReason = modalCheck.isVerify ? 'modal_verify' : 'modal_blocked';
           await sendAlert(
             modalCheck.isVerify
-              ? `Vérification Cloudflare demandée (${openedCount} paquet(s) ouvert(s)).`
+              ? `Vérification Cloudflare bloquée même sous Camoucat (${openedCount} paquet(s) ouvert(s)).`
               : `Pop-up bloquante impossible à fermer (${openedCount} paquet(s) ouvert(s)).`
           );
           break;
@@ -763,7 +877,7 @@ async function updateGitHubSecret(b64Value) {
           stopReason = blockers.isVerify ? 'captcha_detected' : 'api_timeout';
           await sendAlert(
             blockers.isVerify
-              ? `Vérification Cloudflare demandée (${openedCount} paquet(s) ouvert(s)).`
+              ? `Vérification Cloudflare bloquée même sous Camoucat (${openedCount} paquet(s) ouvert(s)).`
               : `Ouverture bloquée sans réponse API (click=${clickStatus}, modal=${blockers.open}).`
           );
           break;
@@ -812,7 +926,7 @@ async function updateGitHubSecret(b64Value) {
           } else if (apiStatus === 403 && cleanErr.toLowerCase().includes('human_verification')) {
             stopReason = 'human_verification';
             await sendAlert(
-              `Vérification Cloudflare demandée (${openedCount} paquet(s) ouvert(s)).`
+              `Vérification Cloudflare bloquée même sous Camoucat (${openedCount} paquet(s) ouvert(s)).`
             );
           } else {
             stopReason = `api_http_${apiStatus}`;
@@ -866,6 +980,6 @@ async function updateGitHubSecret(b64Value) {
 
   logStep('done', { opened: openedCount, notable: sessionHits.length, reason: stopReason });
 })().catch((err) => {
-  logStep('fatal', { name: err?.name || 'Error' });
+  logStep('fatal', { name: err?.name || 'Error', msg: String(err?.message || '').slice(0, 120) });
   process.exit(1);
 });
