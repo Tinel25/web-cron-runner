@@ -376,6 +376,15 @@ async function solveTurnstileModal(page) {
   };
   page.on('response', onAutoOpen);
 
+  const waitForPostModalAutoOpen = async (ms = 3500) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (autoOpenData) return true;
+      await sleep(250);
+    }
+    return Boolean(autoOpenData);
+  };
+
   let lastClick = null;
   let lastBox = null;
 
@@ -389,7 +398,8 @@ async function solveTurnstileModal(page) {
       }
       const info = await getModalInfo(page);
       if (!info.open) {
-        logStep('turnstile', { status: 'invisible_passed' });
+        const gotData = await waitForPostModalAutoOpen(3500);
+        logStep('turnstile', { status: gotData ? 'invisible_auto_open' : 'invisible_passed' });
         return { solved: true, autoOpenData };
       }
       if (!box) box = await getTurnstileWidgetBox(page);
@@ -405,7 +415,10 @@ async function solveTurnstileModal(page) {
         }
         const info = await getModalInfo(page);
         if (!info.open) {
-          logStep('turnstile', { status: 'invisible_passed_late' });
+          const gotData = await waitForPostModalAutoOpen(3500);
+          logStep('turnstile', {
+            status: gotData ? 'invisible_auto_open_late' : 'invisible_passed_late'
+          });
           return { solved: true, autoOpenData };
         }
         box = await getTurnstileWidgetBox(page);
@@ -423,7 +436,8 @@ async function solveTurnstileModal(page) {
     for (let attempt = 1; attempt <= 2; attempt++) {
       const preCheck = await getModalInfo(page);
       if (!preCheck.open || autoOpenData) {
-        logStep('turnstile', { attempt, status: 'auto_passed' });
+        const gotData = autoOpenData ? true : await waitForPostModalAutoOpen(3500);
+        logStep('turnstile', { attempt, status: gotData ? 'auto_passed_open' : 'auto_passed' });
         return { solved: true, autoOpenData };
       }
 
@@ -455,7 +469,8 @@ async function solveTurnstileModal(page) {
         }
         const check = await getModalInfo(page);
         if (!check.open) {
-          logStep('turnstile', { attempt, status: 'solved' });
+          const gotData = await waitForPostModalAutoOpen(3500);
+          logStep('turnstile', { attempt, status: gotData ? 'solved_auto_open' : 'solved' });
           return { solved: true, autoOpenData };
         }
       }
@@ -898,11 +913,18 @@ async function updateGitHubSecret(b64Value) {
             if (res.solved) {
               if (res.autoOpenData) {
                 recordOpenedPack(res.autoOpenData, i, { via: 'turnstile_auto' });
+                if (remaining !== null && remaining <= 0) {
+                  stopReason = 'all_opened';
+                  break;
+                }
                 if (openedCount >= MAX_PACKS_PER_RUN) {
                   stopReason = 'batch_limit';
                   break;
                 }
                 await sleep(randInt(1800, 3200));
+                await dismissRevealOrReload(page, targetUrl);
+              } else {
+                await sleep(randInt(1500, 2800));
                 await dismissRevealOrReload(page, targetUrl);
               }
               await sleep(randInt(1500, 2800));
@@ -954,11 +976,18 @@ async function updateGitHubSecret(b64Value) {
             if (res.solved) {
               if (res.autoOpenData) {
                 recordOpenedPack(res.autoOpenData, i, { via: 'turnstile_auto' });
+                if (remaining !== null && remaining <= 0) {
+                  stopReason = 'all_opened';
+                  break;
+                }
                 if (openedCount >= MAX_PACKS_PER_RUN) {
                   stopReason = 'batch_limit';
                   break;
                 }
                 await sleep(randInt(1800, 3200));
+                await dismissRevealOrReload(page, targetUrl);
+              } else {
+                await sleep(randInt(1500, 2800));
                 await dismissRevealOrReload(page, targetUrl);
               }
               await sleep(randInt(1500, 2800));
@@ -1007,11 +1036,18 @@ async function updateGitHubSecret(b64Value) {
             if (res.solved) {
               if (res.autoOpenData) {
                 recordOpenedPack(res.autoOpenData, i, { via: 'turnstile_auto' });
+                if (remaining !== null && remaining <= 0) {
+                  stopReason = 'all_opened';
+                  break;
+                }
                 if (openedCount >= MAX_PACKS_PER_RUN) {
                   stopReason = 'batch_limit';
                   break;
                 }
                 await sleep(randInt(1800, 3200));
+                await dismissRevealOrReload(page, targetUrl);
+              } else {
+                await sleep(randInt(1500, 2800));
                 await dismissRevealOrReload(page, targetUrl);
               }
               await sleep(randInt(1500, 2800));
