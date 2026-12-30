@@ -15,6 +15,7 @@ const SESSION_GH_TOKEN = process.env.SESSION_GH_TOKEN?.trim();
 const GITHUB_REPOSITORY = process.env.GITHUB_REPOSITORY?.trim();
 const SESSION_SECRET_NAME = process.env.SESSION_SECRET_NAME?.trim() || 'SESSION_STATE_B64';
 const ACCOUNT_LABEL = process.env.ACCOUNT_LABEL?.trim() || '';
+const SUPPRESS_TURNSTILE_ALERT = process.env.SUPPRESS_TURNSTILE_ALERT === 'true';
 
 const MAX_PACKS_PER_RUN = Number(process.env.MAX_PACKS_PER_RUN) || 10;
 const PACK_COOLDOWN_MIN_MS = 12000;
@@ -40,6 +41,14 @@ function logStep(step, fields = {}) {
     .filter(([, v]) => v !== undefined)
     .map(([k, v]) => `${k}=${v}`);
   console.log(`[Task] step=${step}${parts.length ? ' ' + parts.join(' ') : ''}`);
+}
+
+function setGitHubOutput(key, value) {
+  const outputPath = process.env.GITHUB_OUTPUT;
+  if (!outputPath) return;
+  try {
+    fs.appendFileSync(outputPath, `${key}=${value}\n`);
+  } catch {}
 }
 
 function formatDuration(ms) {
@@ -169,7 +178,7 @@ async function sendAlert(content) {
 }
 
 async function sendDebugScreenshot(page, clickPos, content) {
-  if (!NOTIFY_WEBHOOK) return;
+  if (!NOTIFY_WEBHOOK || SUPPRESS_TURNSTILE_ALERT) return;
   try {
     if (clickPos && typeof clickPos.x === 'number' && typeof clickPos.y === 'number') {
       await page
@@ -332,6 +341,15 @@ async function readCounterFromDom(page) {
   }
 }
 
+async function warmUpHumanMouse(page) {
+  try {
+    await page.mouse.move(randInt(300, 700), randInt(220, 420));
+    await sleep(randInt(250, 550));
+    await page.mouse.move(randInt(750, 1150), randInt(320, 540));
+    await sleep(randInt(200, 450));
+  } catch {}
+}
+
 async function getModalInfo(page) {
   try {
     const hasTurnstileFrame = page
@@ -388,7 +406,7 @@ async function getModalInfo(page) {
   }
 }
 
-async function getTurnstileWidgetBox(page) {
+async function getTurnstileWidgetBox(page, { allowGeomFallback = false } = {}) {
   const iframeLoc = page
     .locator(
       'iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[title*="Cloudflare" i]'
@@ -400,7 +418,7 @@ async function getTurnstileWidgetBox(page) {
   }
 
   return await page
-    .evaluate(() => {
+    .evaluate((useGeomFallback) => {
       const input = document.querySelector('input[name="cf-turnstile-response"]');
       if (input) {
         let el = input.parentElement;
@@ -446,44 +464,68 @@ async function getTurnstileWidgetBox(page) {
           }
         }
 
-        const mr = modal.getBoundingClientRect();
-        const cancelBtn = Array.from(modal.querySelectorAll('button')).find((b) => {
-          const t = (b.textContent || '').trim().toLowerCase();
-          return t === 'annuler' || t === 'cancel';
-        });
-        const topRef = heading ? heading.getBoundingClientRect().bottom + 32 : mr.top + 85;
-        const botRef = cancelBtn ? cancelBtn.getBoundingClientRect().top - 8 : mr.bottom - 50;
-        if (botRef > topRef + 30) {
-          const h = 65;
-          const w = 300;
-          return {
-            x: mr.left + (mr.width - w) / 2,
-            y: (topRef + botRef) / 2 - h / 2,
-            width: w,
-            height: h,
-            src: 'modal_geom'
-          };
+        if (useGeomFallback) {
+          const mr = modal.getBoundingClientRect();
+          const cancelBtn = Array.from(modal.querySelectorAll('button')).find((b) => {
+            const t = (b.textContent || '').trim().toLowerCase();
+            return t === 'annuler' || t === 'cancel';
+          });
+          const topRef = heading ? heading.getBoundingClientRect().bottom + 32 : mr.top + 85;
+          const botRef = cancelBtn ? cancelBtn.getBoundingClientRect().top - 8 : mr.bottom - 50;
+          if (botRef > topRef + 30) {
+            const h = 65;
+            const w = 300;
+            return {
+              x: mr.left + (mr.width - w) / 2,
+              y: (topRef + botRef) / 2 - h / 2,
+              width: w,
+              height: h,
+              src: 'modal_geom'
+            };
+          }
         }
       }
 
       return null;
-    })
+    }, allowGeomFallback)
     .catch(() => null);
+}
+
+async function waitForMountedWidget(page, maxMs = 9000) {
+  const end = Date.now() + maxMs;
+  while (Date.now() < end) {
+    const info = await getModalInfo(page);
+    if (!info.open) return { closed: true, box: null };
+    const box = await getTurnstileWidgetBox(page, { allowGeomFallback: false });
+    if (box) return { closed: false, box };
+    await sleep(600);
+  }
+  return { closed: false, box: null };
 }
 
 async function solveTurnstileModal(page) {
   let autoOpenData = null;
-  const onAutoOpen = async (res) => {
-    if (
-      res.url().includes('/api/packs/open') &&
-      res.request().method() === 'POST' &&
-      res.ok()
-    ) {
-      const data = await res.json().catch(() => null);
-      if (data) autoOpenData = data;
+  let lastAutoOpenStatus = null;
+  let cfErrCount = 0;
+
+  const onResponse = async (res) => {
+    const url = res.url();
+    if (url.includes('/api/packs/open') && res.request().method() === 'POST') {
+      lastAutoOpenStatus = res.status();
+      if (res.ok()) {
+        const data = await res.json().catch(() => null);
+        if (data) autoOpenData = data;
+      }
+    } else if (url.includes('challenges.cloudflare.com') && res.status() >= 400) {
+      cfErrCount++;
     }
   };
-  page.on('response', onAutoOpen);
+  const onReqFailed = (req) => {
+    if (req.url().includes('challenges.cloudflare.com')) cfErrCount++;
+  };
+
+  page.on('response', onResponse);
+  page.on('requestfailed', onReqFailed);
 
   const waitForPostModalAutoOpen = async (ms = 3500) => {
     const end = Date.now() + ms;
@@ -494,13 +536,16 @@ async function solveTurnstileModal(page) {
     return Boolean(autoOpenData);
   };
 
+  const countCfFrames = () =>
+    page.frames().filter((f) => f.url().includes('challenges.cloudflare.com')).length;
+
   let lastClick = null;
   let lastBox = null;
 
   try {
     const passiveStart = Date.now();
     let box = null;
-    while (Date.now() - passiveStart < 7000) {
+    while (Date.now() - passiveStart < 9000) {
       if (autoOpenData) {
         logStep('turnstile', { status: 'invisible_auto_open' });
         return { solved: true, autoOpenData };
@@ -511,52 +556,59 @@ async function solveTurnstileModal(page) {
         logStep('turnstile', { status: gotData ? 'invisible_auto_open' : 'invisible_passed' });
         return { solved: true, autoOpenData };
       }
-      if (!box) box = await getTurnstileWidgetBox(page);
+      if (!box) box = await getTurnstileWidgetBox(page, { allowGeomFallback: false });
       await sleep(700);
     }
 
     if (!box) {
-      const extraStart = Date.now();
-      while (Date.now() - extraStart < 8000) {
-        if (autoOpenData) {
-          logStep('turnstile', { status: 'invisible_auto_open_late' });
-          return { solved: true, autoOpenData };
-        }
-        const info = await getModalInfo(page);
-        if (!info.open) {
-          const gotData = await waitForPostModalAutoOpen(3500);
-          logStep('turnstile', {
-            status: gotData ? 'invisible_auto_open_late' : 'invisible_passed_late'
-          });
-          return { solved: true, autoOpenData };
-        }
-        box = await getTurnstileWidgetBox(page);
-        if (box) break;
-        await sleep(700);
+      const waitRes = await waitForMountedWidget(page, 8000);
+      if (waitRes.closed || autoOpenData) {
+        const gotData = autoOpenData ? true : await waitForPostModalAutoOpen(3500);
+        logStep('turnstile', {
+          status: gotData ? 'invisible_auto_open_late' : 'invisible_passed_late'
+        });
+        return { solved: true, autoOpenData };
       }
+      box = waitRes.box;
     }
 
     if (!box) {
-      logStep('turnstile', { status: 'box_not_found' });
-      await sendDebugScreenshot(page, null, 'Debug Camoucat : boîte introuvable.');
+      logStep('turnstile', {
+        status: 'box_not_found',
+        cfFrames: countCfFrames(),
+        cfErrs: cfErrCount
+      });
+      await sendDebugScreenshot(
+        page,
+        null,
+        `Debug Camoucat : boîte introuvable (cfFrames=${countCfFrames()}, cfErrs=${cfErrCount}).`
+      );
       return { solved: false, autoOpenData };
     }
 
     const clickOffsets = [
       { dx: randInt(25, 28), dy: randInt(-1, 1) },
-      { dx: randInt(23, 26), dy: randInt(-2, 1) },
-      { dx: 26, dy: 0 }
+      { dx: randInt(24, 27), dy: randInt(-1, 1) }
     ];
 
     for (let attempt = 1; attempt <= clickOffsets.length; attempt++) {
-      const preCheck = await getModalInfo(page);
-      if (!preCheck.open || autoOpenData) {
+      const mounted = await waitForMountedWidget(page, 8000);
+      if (mounted.closed || autoOpenData) {
         const gotData = autoOpenData ? true : await waitForPostModalAutoOpen(3500);
         logStep('turnstile', { attempt, status: gotData ? 'auto_passed_open' : 'auto_passed' });
         return { solved: true, autoOpenData };
       }
+      if (!mounted.box) {
+        logStep('turnstile', {
+          attempt,
+          status: 'widget_collapsed',
+          cfFrames: countCfFrames(),
+          cfErrs: cfErrCount
+        });
+        break;
+      }
 
-      const freshBox = (await getTurnstileWidgetBox(page)) || box;
+      const freshBox = mounted.box;
       lastBox = freshBox;
       const widgetHeight = Math.min(freshBox.height, 65);
       const offset = clickOffsets[attempt - 1];
@@ -564,14 +616,17 @@ async function solveTurnstileModal(page) {
       const targetY = freshBox.y + widgetHeight / 2 + offset.dy;
       lastClick = { x: targetX, y: targetY };
 
+      await page.mouse.move(targetX + randInt(-25, 25), targetY + randInt(-20, 20));
+      await sleep(randInt(140, 280));
       await page.mouse.move(targetX, targetY);
-      await sleep(randInt(120, 260));
-      await page.mouse.click(targetX, targetY, { delay: randInt(50, 110) });
+      await sleep(randInt(120, 240));
+      await page.mouse.click(targetX, targetY, { delay: randInt(55, 115) });
 
       logStep('turnstile', {
         attempt,
         status: 'clicked',
         src: freshBox.src || '?',
+        cfFrames: countCfFrames(),
         bx: Math.round(freshBox.x),
         by: Math.round(freshBox.y),
         bw: Math.round(freshBox.width),
@@ -581,7 +636,7 @@ async function solveTurnstileModal(page) {
       });
 
       const pollStart = Date.now();
-      while (Date.now() - pollStart < 12000) {
+      while (Date.now() - pollStart < 15000) {
         await sleep(800);
         if (autoOpenData) {
           logStep('turnstile', { attempt, status: 'solved_auto_open' });
@@ -602,18 +657,26 @@ async function solveTurnstileModal(page) {
       )
       .catch(() => -1);
 
-    logStep('turnstile', { status: 'failed', tokenLen });
+    logStep('turnstile', {
+      status: 'failed',
+      tokenLen,
+      cfFrames: countCfFrames(),
+      cfErrs: cfErrCount,
+      autoOpenHttp: lastAutoOpenStatus ?? 'none'
+    });
+
     const boxDesc = lastBox
       ? `${Math.round(lastBox.width)}x${Math.round(lastBox.height)} (${lastBox.src})`
       : 'inconnue';
     await sendDebugScreenshot(
       page,
       lastClick,
-      `Debug Camoucat — clic x=${Math.round(lastClick?.x || 0)}, y=${Math.round(lastClick?.y || 0)}, boîte ${boxDesc}, tokenLen=${tokenLen}`
+      `Debug Camoucat — clic x=${Math.round(lastClick?.x || 0)}, y=${Math.round(lastClick?.y || 0)}, boîte ${boxDesc}, tokenLen=${tokenLen}, cfFrames=${countCfFrames()}, cfErrs=${cfErrCount}`
     );
     return { solved: false, autoOpenData };
   } finally {
-    page.off('response', onAutoOpen);
+    page.off('response', onResponse);
+    page.off('requestfailed', onReqFailed);
   }
 }
 
@@ -978,6 +1041,19 @@ async function updateGitHubSecret(b64Value) {
     });
   }
 
+  async function handleTurnstileFailure(reason) {
+    stopReason = reason;
+    const willRetryOnNewVm = SUPPRESS_TURNSTILE_ALERT && openedCount === 0;
+    if (willRetryOnNewVm) {
+      setGitHubOutput('retry_turnstile', 'true');
+      logStep('turnstile_retry', { scheduled: true, reason });
+      return;
+    }
+    await sendAlert(
+      `Vérification Cloudflare bloquée même sous Camoucat (${openedCount} paquet(s) ouvert(s)).`
+    );
+  }
+
   try {
     if (initialState?.cookies?.length) {
       await context.addCookies(initialState.cookies);
@@ -1022,7 +1098,8 @@ async function updateGitHubSecret(b64Value) {
     } else if (!ready.btnVisible) {
       stopReason = 'button_not_found';
     } else {
-      await sleep(randInt(2000, 4000));
+      await warmUpHumanMouse(page);
+      await sleep(randInt(1800, 3200));
 
       const maxLoops = MAX_PACKS_PER_RUN + 3;
       const maxTurnstileTries = 2;
@@ -1065,12 +1142,14 @@ async function updateGitHubSecret(b64Value) {
             }
           }
 
-          stopReason = modalCheck.isVerify ? 'modal_verify' : 'modal_blocked';
-          await sendAlert(
-            modalCheck.isVerify
-              ? `Vérification Cloudflare bloquée même sous Camoucat (${openedCount} paquet(s) ouvert(s)).`
-              : `Pop-up bloquante impossible à fermer (${openedCount} paquet(s) ouvert(s)).`
-          );
+          if (modalCheck.isVerify) {
+            await handleTurnstileFailure('modal_verify');
+          } else {
+            stopReason = 'modal_blocked';
+            await sendAlert(
+              `Pop-up bloquante impossible à fermer (${openedCount} paquet(s) ouvert(s)).`
+            );
+          }
           break;
         }
 
@@ -1135,12 +1214,15 @@ async function updateGitHubSecret(b64Value) {
             modal: blockers.open,
             captcha: blockers.isVerify
           });
-          stopReason = blockers.isVerify ? 'captcha_detected' : 'api_timeout';
-          await sendAlert(
-            blockers.isVerify
-              ? `Vérification Cloudflare bloquée même sous Camoucat (${openedCount} paquet(s) ouvert(s)).`
-              : `Ouverture bloquée sans réponse API (click=${clickStatus}, modal=${blockers.open}).`
-          );
+
+          if (blockers.isVerify) {
+            await handleTurnstileFailure('captcha_detected');
+          } else {
+            stopReason = 'api_timeout';
+            await sendAlert(
+              `Ouverture bloquée sans réponse API (click=${clickStatus}, modal=${blockers.open}).`
+            );
+          }
           break;
         }
 
@@ -1217,10 +1299,7 @@ async function updateGitHubSecret(b64Value) {
               );
             }
           } else if (apiStatus === 403 && cleanErr.toLowerCase().includes('human_verification')) {
-            stopReason = 'human_verification';
-            await sendAlert(
-              `Vérification Cloudflare bloquée même sous Camoucat (${openedCount} paquet(s) ouvert(s)).`
-            );
+            await handleTurnstileFailure('human_verification');
           } else {
             stopReason = `api_http_${apiStatus}`;
             await sendAlert(`Erreur serveur (${apiStatus}) : ${cleanErr}`);
