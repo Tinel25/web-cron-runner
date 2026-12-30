@@ -54,10 +54,13 @@ jobs:
           restore-keys: |
             camoucat-browser-v1-
 
-      - name: Install Firefox system dependencies & Xvfb
+      - name: Ensure Xvfb is installed
+        timeout-minutes: 3
         run: |
-          npx playwright-core install-deps firefox
-          command -v xvfb-run >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y xvfb)
+          if ! command -v xvfb-run >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true update
+            sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true install -y --no-install-recommends xvfb
+          fi
 
       - name: Fetch Camoucat browser
         env:
@@ -103,10 +106,13 @@ jobs:
           restore-keys: |
             camoucat-browser-v1-
 
-      - name: Install Firefox system dependencies & Xvfb
+      - name: Ensure Xvfb is installed
+        timeout-minutes: 3
         run: |
-          npx playwright-core install-deps firefox
-          command -v xvfb-run >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y xvfb)
+          if ! command -v xvfb-run >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true update
+            sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true install -y --no-install-recommends xvfb
+          fi
 
       - name: Fetch Camoucat browser
         env:
