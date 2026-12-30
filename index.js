@@ -20,6 +20,7 @@ const MAX_PACKS_PER_RUN = Number(process.env.MAX_PACKS_PER_RUN) || 10;
 const PACK_COOLDOWN_MIN_MS = 12000;
 const PACK_COOLDOWN_MAX_MS = 22000;
 const NOTIFY_COMMON_SUMMARY = true;
+const NOTIFY_DAILY_LIMIT = true;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const randInt = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
@@ -39,6 +40,114 @@ function logStep(step, fields = {}) {
     .filter(([, v]) => v !== undefined)
     .map(([k, v]) => `${k}=${v}`);
   console.log(`[Task] step=${step}${parts.length ? ' ' + parts.join(' ') : ''}`);
+}
+
+function formatDuration(ms) {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) return `${hours}h${String(mins).padStart(2, '0')}`;
+  if (mins > 0) return `${mins}min${secs > 0 ? ` ${secs}s` : ''}`;
+  return `${secs}s`;
+}
+
+function formatParisTime(date) {
+  return new Intl.DateTimeFormat('fr-FR', {
+    timeZone: 'Europe/Paris',
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit'
+  }).format(date);
+}
+
+function parseResetValue(raw, { isRetryAfter = false } = {}) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const str = String(raw).trim();
+  if (!str) return null;
+
+  if (/^\d+(\.\d+)?$/.test(str)) {
+    const num = Number(str);
+    if (!Number.isFinite(num) || num < 0) return null;
+    if (isRetryAfter) return new Date(Date.now() + num * 1000);
+    if (num > 1e12) return new Date(num);
+    if (num > 1e9) return new Date(num * 1000);
+    return new Date(Date.now() + num * 1000);
+  }
+
+  const parsed = new Date(str);
+  if (!Number.isNaN(parsed.getTime())) return parsed;
+  return null;
+}
+
+function extractRateLimitInfo(apiRes, apiData) {
+  let headers = {};
+  try {
+    headers = apiRes.headers() || {};
+  } catch {}
+
+  const retryAfterRaw = headers['retry-after'] ?? null;
+  const resetHeaderRaw =
+    headers['x-ratelimit-reset'] ??
+    headers['ratelimit-reset'] ??
+    headers['x-rate-limit-reset'] ??
+    null;
+  const limitHeader = headers['x-ratelimit-limit'] ?? headers['ratelimit-limit'] ?? null;
+  const remHeader = headers['x-ratelimit-remaining'] ?? headers['ratelimit-remaining'] ?? null;
+
+  const data = apiData && typeof apiData === 'object' ? apiData : {};
+  const bodyRetryRaw =
+    data.retry_after ?? data.retryAfter ?? data.retry_in ?? data.seconds_remaining ?? null;
+  const bodyResetRaw =
+    data.reset_at ??
+    data.resetAt ??
+    data.resets_at ??
+    data.resetsAt ??
+    data.next_reset ??
+    data.available_at ??
+    data.reset ??
+    null;
+
+  let resetDate = null;
+  let source = 'none';
+
+  if (retryAfterRaw !== null) {
+    resetDate = parseResetValue(retryAfterRaw, { isRetryAfter: true });
+    if (resetDate) source = 'header:retry-after';
+  }
+  if (!resetDate && resetHeaderRaw !== null) {
+    resetDate = parseResetValue(resetHeaderRaw);
+    if (resetDate) source = 'header:ratelimit-reset';
+  }
+  if (!resetDate && bodyRetryRaw !== null) {
+    resetDate = parseResetValue(bodyRetryRaw, { isRetryAfter: true });
+    if (resetDate) source = 'body:retry_after';
+  }
+  if (!resetDate && bodyResetRaw !== null) {
+    resetDate = parseResetValue(bodyResetRaw);
+    if (resetDate) source = 'body:reset_at';
+  }
+
+  const rlHeadersList = Object.entries(headers)
+    .filter(([k]) => /retry|limit|reset|quota/i.test(k))
+    .map(([k, v]) => `${k}=${String(v).replace(/\s+/g, '_')}`);
+
+  const bodyKeys = Object.keys(data);
+  const waitMs = resetDate ? Math.max(0, resetDate.getTime() - Date.now()) : null;
+
+  return {
+    source,
+    retryAfterRaw: retryAfterRaw ?? 'none',
+    resetHeaderRaw: resetHeaderRaw ?? 'none',
+    limitHeader: limitHeader ?? undefined,
+    remHeader: remHeader ?? undefined,
+    resetIso: resetDate ? resetDate.toISOString() : 'unknown',
+    resetParis: resetDate ? formatParisTime(resetDate) : null,
+    waitHuman: waitMs !== null ? formatDuration(waitMs) : null,
+    rlHeaders: rlHeadersList.length ? rlHeadersList.join(';') : 'none',
+    bodyKeys: bodyKeys.length ? bodyKeys.join(',') : 'none'
+  };
 }
 
 async function sendWebhook(payload) {
@@ -433,7 +542,13 @@ async function solveTurnstileModal(page) {
       return { solved: false, autoOpenData };
     }
 
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    const clickOffsets = [
+      { dx: randInt(25, 28), dy: randInt(-1, 1) },
+      { dx: randInt(23, 26), dy: randInt(-2, 1) },
+      { dx: 26, dy: 0 }
+    ];
+
+    for (let attempt = 1; attempt <= clickOffsets.length; attempt++) {
       const preCheck = await getModalInfo(page);
       if (!preCheck.open || autoOpenData) {
         const gotData = autoOpenData ? true : await waitForPostModalAutoOpen(3500);
@@ -443,8 +558,10 @@ async function solveTurnstileModal(page) {
 
       const freshBox = (await getTurnstileWidgetBox(page)) || box;
       lastBox = freshBox;
-      const targetX = freshBox.x + randInt(24, 34);
-      const targetY = freshBox.y + freshBox.height / 2 + randInt(-4, 4);
+      const widgetHeight = Math.min(freshBox.height, 65);
+      const offset = clickOffsets[attempt - 1];
+      const targetX = freshBox.x + offset.dx;
+      const targetY = freshBox.y + widgetHeight / 2 + offset.dy;
       lastClick = { x: targetX, y: targetY };
 
       await page.mouse.move(targetX, targetY);
@@ -464,7 +581,7 @@ async function solveTurnstileModal(page) {
       });
 
       const pollStart = Date.now();
-      while (Date.now() - pollStart < 15000) {
+      while (Date.now() - pollStart < 12000) {
         await sleep(800);
         if (autoOpenData) {
           logStep('turnstile', { attempt, status: 'solved_auto_open' });
@@ -813,17 +930,18 @@ async function updateGitHubSecret(b64Value) {
 
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wm-camou-'));
   const context = await Camoucat({
-  persistent_context: true,
-  user_data_dir: profileDir,
-  headless: false,
-  humanize: true,
-  os: 'linux',
-  locale: 'fr-FR',
-  canvas_noise: false,
-  i_know_what_im_doing: true,
-  screen: { minWidth: 1280, maxWidth: 1920, minHeight: 720, maxHeight: 1080 },
-  exclude_addons: ['UBO']
-});
+    persistent_context: true,
+    user_data_dir: profileDir,
+    headless: false,
+    humanize: true,
+    os: 'linux',
+    locale: 'fr-FR',
+    canvas_noise: false,
+    i_know_what_im_doing: true,
+    screen: { minWidth: 1280, maxWidth: 1920, minHeight: 720, maxHeight: 1080 },
+    exclude_addons: ['UBO']
+  });
+
   let stopReason = 'completed';
   let openedCount = 0;
   let remaining = null;
@@ -1073,6 +1191,31 @@ async function updateGitHubSecret(b64Value) {
           if (apiStatus === 401) {
             stopReason = 'api_auth_error';
             await sendAlert('Session expirée pendant le traitement : renouvellement nécessaire.');
+          } else if (apiStatus === 429) {
+            const rl = extractRateLimitInfo(apiRes, apiData);
+            logStep('rate_limit', {
+              idx: i,
+              src: rl.source,
+              retryAfter: rl.retryAfterRaw,
+              resetHeader: rl.resetHeaderRaw,
+              limit: rl.limitHeader,
+              remaining: rl.remHeader,
+              resetParis: rl.resetParis ? rl.resetParis.replace(/\s+/g, '_') : 'unknown',
+              wait: rl.waitHuman || 'unknown',
+              resetIso: rl.resetIso,
+              rlHeaders: rl.rlHeaders,
+              bodyKeys: rl.bodyKeys
+            });
+            stopReason = 'daily_limit';
+            if (NOTIFY_DAILY_LIMIT) {
+              const remText = remaining === null || remaining === undefined ? '?' : remaining;
+              const resetText = rl.resetParis
+                ? ` Réinitialisation estimée : ${rl.resetParis} (dans ${rl.waitHuman}).`
+                : ' Aucune heure de réinitialisation indiquée par le serveur.';
+              await sendAlert(
+                `⏳ Limite quotidienne atteinte (${openedCount} paquet(s) ouvert(s) • reste ${remText}).${resetText}`
+              );
+            }
           } else if (apiStatus === 403 && cleanErr.toLowerCase().includes('human_verification')) {
             stopReason = 'human_verification';
             await sendAlert(
