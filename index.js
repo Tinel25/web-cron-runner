@@ -813,15 +813,17 @@ async function updateGitHubSecret(b64Value) {
 
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wm-camou-'));
   const context = await Camoucat({
-    persistent_context: true,
-    user_data_dir: profileDir,
-    headless: false,
-    humanize: true,
-    geoip: true,
-    screen: { minWidth: 1280, maxWidth: 1920, minHeight: 720, maxHeight: 1080 },
-    exclude_addons: ['UBO']
-  });
-
+  persistent_context: true,
+  user_data_dir: profileDir,
+  headless: false,
+  humanize: true,
+  os: 'linux',
+  locale: 'fr-FR',
+  canvas_noise: false,
+  i_know_what_im_doing: true,
+  screen: { minWidth: 1280, maxWidth: 1920, minHeight: 720, maxHeight: 1080 },
+  exclude_addons: ['UBO']
+});
   let stopReason = 'completed';
   let openedCount = 0;
   let remaining = null;
