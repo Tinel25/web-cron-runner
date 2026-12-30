@@ -22,6 +22,8 @@ jobs:
     if: ${{ inputs.account == '' || inputs.account == 'all' || inputs.account == 'moi' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      retry_turnstile: ${{ steps.run_script.outputs.retry_turnstile }}
     env:
       CI: 'true'
       APP_URL: ${{ secrets.APP_URL }}
@@ -30,6 +32,7 @@ jobs:
       ACCOUNT_LABEL: ''
       NOTIFY_WEBHOOK: ${{ secrets.NOTIFY_WEBHOOK }}
       SESSION_GH_TOKEN: ${{ secrets.SESSION_GH_TOKEN }}
+      SUPPRESS_TURNSTILE_ALERT: 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -68,10 +71,125 @@ jobs:
         run: npx camoucat fetch
 
       - name: Run automation script
+        id: run_script
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" node index.js
+
+  run-moi-retry:
+    needs: run-moi
+    if: ${{ always() && needs.run-moi.result == 'success' && needs.run-moi.outputs.retry_turnstile == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CI: 'true'
+      APP_URL: ${{ secrets.APP_URL }}
+      SESSION_STATE_B64: ${{ secrets.SESSION_STATE_B64 }}
+      SESSION_SECRET_NAME: SESSION_STATE_B64
+      ACCOUNT_LABEL: ''
+      NOTIFY_WEBHOOK: ${{ secrets.NOTIFY_WEBHOOK }}
+      SESSION_GH_TOKEN: ${{ secrets.SESSION_GH_TOKEN }}
+      SUPPRESS_TURNSTILE_ALERT: 'false'
+    steps:
+      - name: Wait before retrying on new VM
+        run: sleep 30
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+        run: npm install --no-audit --no-fund
+
+      - name: Cache Camoucat browser
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/camoucat
+            ~/.cache/camoucore
+          key: camoucat-browser-v1-${{ hashFiles('package.json') }}
+          restore-keys: |
+            camoucat-browser-v1-
+
+      - name: Ensure Xvfb is installed
+        timeout-minutes: 3
+        run: |
+          if ! command -v xvfb-run >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true update
+            sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true install -y --no-install-recommends xvfb
+          fi
+
+      - name: Fetch Camoucat browser
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx camoucat fetch
+
+      - name: Run automation script (retry)
         run: xvfb-run -a --server-args="-screen 0 1920x1080x24" node index.js
 
   run-frere:
     if: ${{ inputs.account == '' || inputs.account == 'all' || inputs.account == 'frere' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      retry_turnstile: ${{ steps.run_script.outputs.retry_turnstile }}
+    env:
+      CI: 'true'
+      APP_URL: ${{ secrets.APP_URL }}
+      SESSION_STATE_B64: ${{ secrets.SESSION_STATE_B64_FRERE }}
+      SESSION_SECRET_NAME: SESSION_STATE_B64_FRERE
+      ACCOUNT_LABEL: 'Frère'
+      NOTIFY_WEBHOOK: ${{ secrets.NOTIFY_WEBHOOK_FRERE || secrets.NOTIFY_WEBHOOK }}
+      SESSION_GH_TOKEN: ${{ secrets.SESSION_GH_TOKEN }}
+      SUPPRESS_TURNSTILE_ALERT: 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+        run: npm install --no-audit --no-fund
+
+      - name: Cache Camoucat browser
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/camoucat
+            ~/.cache/camoucore
+          key: camoucat-browser-v1-${{ hashFiles('package.json') }}
+          restore-keys: |
+            camoucat-browser-v1-
+
+      - name: Ensure Xvfb is installed
+        timeout-minutes: 3
+        run: |
+          if ! command -v xvfb-run >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true update
+            sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true install -y --no-install-recommends xvfb
+          fi
+
+      - name: Fetch Camoucat browser
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx camoucat fetch
+
+      - name: Run automation script
+        id: run_script
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" node index.js
+
+  run-frere-retry:
+    needs: run-frere
+    if: ${{ always() && needs.run-frere.result == 'success' && needs.run-frere.outputs.retry_turnstile == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -82,7 +200,11 @@ jobs:
       ACCOUNT_LABEL: 'Frère'
       NOTIFY_WEBHOOK: ${{ secrets.NOTIFY_WEBHOOK_FRERE || secrets.NOTIFY_WEBHOOK }}
       SESSION_GH_TOKEN: ${{ secrets.SESSION_GH_TOKEN }}
+      SUPPRESS_TURNSTILE_ALERT: 'false'
     steps:
+      - name: Wait before retrying on new VM
+        run: sleep 30
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -119,5 +241,5 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx camoucat fetch
 
-      - name: Run automation script
+      - name: Run automation script (retry)
         run: xvfb-run -a --server-args="-screen 0 1920x1080x24" node index.js
