@@ -1,11 +1,15 @@
 import { Camoucat } from 'camoucat';
+import { execFile } from 'child_process';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import { createRequire } from 'module';
 import os from 'os';
 import path from 'path';
+import { promisify } from 'util';
 
 dotenv.config();
+
+const execFileAsync = promisify(execFile);
 
 const APP_URL = process.env.APP_URL?.trim();
 const NOTIFY_WEBHOOK = process.env.NOTIFY_WEBHOOK?.trim();
@@ -25,6 +29,7 @@ const NOTIFY_DAILY_LIMIT = true;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const randInt = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
+const clamp = (val, min, max) => Math.max(min, Math.min(max, Math.round(val)));
 
 const RARITY_META = {
   L: { order: 1, emoji: '🟨', label: 'L', color: 0xfacc15 },
@@ -49,6 +54,122 @@ function setGitHubOutput(key, value) {
   try {
     fs.appendFileSync(outputPath, `${key}=${value}\n`);
   } catch {}
+}
+
+let xdotoolChecked = false;
+let xdotoolAvailable = false;
+
+async function hasXdotool() {
+  if (xdotoolChecked) return xdotoolAvailable;
+  xdotoolChecked = true;
+  if (process.platform !== 'linux' || !process.env.DISPLAY) {
+    xdotoolAvailable = false;
+    return false;
+  }
+  try {
+    await execFileAsync('xdotool', ['--version'], { timeout: 2000 });
+    xdotoolAvailable = true;
+  } catch {
+    xdotoolAvailable = false;
+  }
+  return xdotoolAvailable;
+}
+
+async function xdo(...args) {
+  await execFileAsync('xdotool', args.map(String), { timeout: 3000 });
+}
+
+async function calibrateX11Offset(page) {
+  if (!(await hasXdotool())) return null;
+
+  try {
+    const installed = await page
+      .evaluate(() => {
+        window.__wmProbePos = null;
+        window.__wmProbeHandler = (e) => {
+          window.__wmProbePos = { x: e.clientX, y: e.clientY };
+        };
+        window.addEventListener('mousemove', window.__wmProbeHandler, { capture: true });
+        return true;
+      })
+      .catch(() => false);
+
+    if (!installed) return null;
+
+    const p1x = 340;
+    const p1y = 430;
+    const p2x = 348;
+    const p2y = 438;
+
+    await xdo('mousemove', '--sync', p1x, p1y);
+    await sleep(60);
+    await xdo('mousemove', '--sync', p2x, p2y);
+    await sleep(120);
+
+    const pos = await page
+      .evaluate(() => {
+        if (window.__wmProbeHandler) {
+          window.removeEventListener('mousemove', window.__wmProbeHandler, { capture: true });
+          delete window.__wmProbeHandler;
+        }
+        const out = window.__wmProbePos;
+        delete window.__wmProbePos;
+        return out;
+      })
+      .catch(() => null);
+
+    if (!pos || typeof pos.x !== 'number' || typeof pos.y !== 'number') return null;
+
+    const offsetX = Math.round(p2x - pos.x);
+    const offsetY = Math.round(p2y - pos.y);
+
+    if (Math.abs(offsetX) > 250 || offsetY < 0 || offsetY > 300) {
+      return null;
+    }
+
+    return { offsetX, offsetY };
+  } catch {
+    return null;
+  }
+}
+
+async function clickWithXdotool(page, targetX, targetY) {
+  const cal = await calibrateX11Offset(page);
+  if (!cal) return { used: false };
+
+  try {
+    const finalX = clamp(targetX + cal.offsetX, 1, 1919);
+    const finalY = clamp(targetY + cal.offsetY, 1, 1079);
+
+    const startX = clamp(finalX + randInt(-70, 70), 1, 1919);
+    const startY = clamp(finalY + randInt(-50, 50), 1, 1079);
+
+    const steps = randInt(6, 9);
+    for (let s = 1; s <= steps; s++) {
+      const t = s / steps;
+      const jitterX = s < steps ? randInt(-3, 3) : 0;
+      const jitterY = s < steps ? randInt(-3, 3) : 0;
+      const curX = clamp(startX + (finalX - startX) * t + jitterX, 1, 1919);
+      const curY = clamp(startY + (finalY - startY) * t + jitterY, 1, 1079);
+      await xdo('mousemove', '--sync', curX, curY);
+      await sleep(randInt(18, 42));
+    }
+
+    await sleep(randInt(110, 220));
+    await xdo('mousedown', '1');
+    await sleep(randInt(60, 115));
+    await xdo('mouseup', '1');
+
+    return {
+      used: true,
+      x11X: finalX,
+      x11Y: finalY,
+      offsetX: cal.offsetX,
+      offsetY: cal.offsetY
+    };
+  } catch {
+    return { used: false };
+  }
 }
 
 function formatDuration(ms) {
@@ -616,15 +737,19 @@ async function solveTurnstileModal(page) {
       const targetY = freshBox.y + widgetHeight / 2 + offset.dy;
       lastClick = { x: targetX, y: targetY };
 
-      await page.mouse.move(targetX + randInt(-25, 25), targetY + randInt(-20, 20));
-      await sleep(randInt(140, 280));
-      await page.mouse.move(targetX, targetY);
-      await sleep(randInt(120, 240));
-      await page.mouse.click(targetX, targetY, { delay: randInt(55, 115) });
+      const xdoRes = await clickWithXdotool(page, targetX, targetY);
+      if (!xdoRes.used) {
+        await page.mouse.move(targetX + randInt(-25, 25), targetY + randInt(-20, 20));
+        await sleep(randInt(140, 280));
+        await page.mouse.move(targetX, targetY);
+        await sleep(randInt(120, 240));
+        await page.mouse.click(targetX, targetY, { delay: randInt(55, 115) });
+      }
 
       logStep('turnstile', {
         attempt,
         status: 'clicked',
+        method: xdoRes.used ? 'xdotool' : 'playwright',
         src: freshBox.src || '?',
         cfFrames: countCfFrames(),
         bx: Math.round(freshBox.x),
@@ -632,7 +757,8 @@ async function solveTurnstileModal(page) {
         bw: Math.round(freshBox.width),
         bh: Math.round(freshBox.height),
         x: Math.round(targetX),
-        y: Math.round(targetY)
+        y: Math.round(targetY),
+        x11: xdoRes.used ? `${xdoRes.x11X}x${xdoRes.x11Y}(+${xdoRes.offsetX},+${xdoRes.offsetY})` : undefined
       });
 
       const pollStart = Date.now();
@@ -981,11 +1107,13 @@ async function updateGitHubSecret(b64Value) {
 
   const initialState = filterStorageState(rawState, APP_URL);
   const initialStateSerialized = JSON.stringify(initialState || {});
+  const xdoReady = await hasXdotool();
 
   logStep('init', {
     engine: 'camoucat',
     account: ACCOUNT_LABEL || 'default',
     ci: IS_CI,
+    xdotool: xdoReady,
     cookies: initialState?.cookies?.length || 0,
     origins: initialState?.origins?.length || 0,
     maxPerRun: MAX_PACKS_PER_RUN
@@ -998,7 +1126,7 @@ async function updateGitHubSecret(b64Value) {
     headless: false,
     humanize: true,
     os: 'linux',
-    locale: 'fr-FR',
+    geoip: true,
     canvas_noise: false,
     i_know_what_im_doing: true,
     screen: { minWidth: 1280, maxWidth: 1920, minHeight: 720, maxHeight: 1080 },
@@ -1006,6 +1134,7 @@ async function updateGitHubSecret(b64Value) {
   });
 
   let stopReason = 'completed';
+  let turnstileFailed = false;
   let openedCount = 0;
   let remaining = null;
   let unexpectedKeys = null;
@@ -1043,6 +1172,7 @@ async function updateGitHubSecret(b64Value) {
 
   async function handleTurnstileFailure(reason) {
     stopReason = reason;
+    turnstileFailed = true;
     const willRetryOnNewVm = SUPPRESS_TURNSTILE_ALERT && openedCount === 0;
     if (willRetryOnNewVm) {
       setGitHubOutput('retry_turnstile', 'true');
@@ -1073,9 +1203,11 @@ async function updateGitHubSecret(b64Value) {
     const dims = await page
       .evaluate(() => ({
         vp: `${window.innerWidth}x${window.innerHeight}`,
-        scr: `${window.screen.width}x${window.screen.height}`
+        scr: `${window.screen.width}x${window.screen.height}`,
+        tz: Intl.DateTimeFormat().resolvedOptions().timeZone || '?',
+        lang: navigator.language || '?'
       }))
-      .catch(() => ({ vp: '?', scr: '?' }));
+      .catch(() => ({ vp: '?', scr: '?', tz: '?', lang: '?' }));
 
     logStep('ready', {
       http: navStatus,
@@ -1084,7 +1216,9 @@ async function updateGitHubSecret(b64Value) {
       counter: ready.counter === null ? 'null' : ready.counter,
       btn: ready.btnVisible,
       vp: dims.vp,
-      scr: dims.scr
+      scr: dims.scr,
+      tz: dims.tz,
+      lang: dims.lang
     });
 
     if (navStatus === 401 || ready.status === 'login') {
@@ -1092,6 +1226,7 @@ async function updateGitHubSecret(b64Value) {
       await sendAlert('Session expirée : renouvellement nécessaire.');
     } else if (navStatus === 403 || ready.status === 'cf') {
       stopReason = 'cf_blocked';
+      turnstileFailed = true;
       await sendAlert('Blocage de sécurité détecté lors de la tâche planifiée.');
     } else if (ready.counter === 0) {
       stopReason = 'none_available';
@@ -1329,20 +1464,34 @@ async function updateGitHubSecret(b64Value) {
 
     await sendDropsSummary(sessionHits, openedCount, remaining, rarityCounts, unexpectedKeys);
 
-    const updatedRaw = await context.storageState();
-    const updatedState = filterStorageState(updatedRaw, APP_URL);
-    if (updatedState && updatedState.cookies.length > 0) {
-      const updatedSerialized = JSON.stringify(updatedState);
-      const changed = updatedSerialized !== initialStateSerialized;
+    const skipSessionSync =
+      turnstileFailed ||
+      stopReason === 'auth_required' ||
+      stopReason === 'api_auth_error' ||
+      stopReason === 'cf_blocked';
 
-      if (!IS_CI) {
-        fs.writeFileSync('session.json', JSON.stringify(updatedState, null, 2));
-        logStep('session_local', { saved: true, changed });
-      } else if (changed) {
-        const newB64 = Buffer.from(JSON.stringify(updatedState), 'utf8').toString('base64');
-        await updateGitHubSecret(newB64);
-      } else {
-        logStep('session_sync', { secret: SESSION_SECRET_NAME, status: 'unchanged' });
+    if (skipSessionSync) {
+      logStep('session_sync', {
+        secret: SESSION_SECRET_NAME,
+        status: 'skipped_after_block',
+        reason: stopReason
+      });
+    } else {
+      const updatedRaw = await context.storageState();
+      const updatedState = filterStorageState(updatedRaw, APP_URL);
+      if (updatedState && updatedState.cookies.length > 0) {
+        const updatedSerialized = JSON.stringify(updatedState);
+        const changed = updatedSerialized !== initialStateSerialized;
+
+        if (!IS_CI) {
+          fs.writeFileSync('session.json', JSON.stringify(updatedState, null, 2));
+          logStep('session_local', { saved: true, changed });
+        } else if (changed) {
+          const newB64 = Buffer.from(JSON.stringify(updatedState), 'utf8').toString('base64');
+          await updateGitHubSecret(newB64);
+        } else {
+          logStep('session_sync', { secret: SESSION_SECRET_NAME, status: 'unchanged' });
+        }
       }
     }
   } finally {
