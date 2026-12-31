@@ -57,12 +57,12 @@ jobs:
           restore-keys: |
             camoucat-browser-v1-
 
-      - name: Ensure Xvfb is installed
+      - name: Ensure Xvfb & xdotool are installed
         timeout-minutes: 3
         run: |
-          if ! command -v xvfb-run >/dev/null 2>&1; then
+          if ! command -v xvfb-run >/dev/null 2>&1 || ! command -v xdotool >/dev/null 2>&1; then
             sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true update
-            sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true install -y --no-install-recommends xvfb
+            sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true install -y --no-install-recommends xvfb xdotool
           fi
 
       - name: Fetch Camoucat browser
@@ -115,12 +115,12 @@ jobs:
           restore-keys: |
             camoucat-browser-v1-
 
-      - name: Ensure Xvfb is installed
+      - name: Ensure Xvfb & xdotool are installed
         timeout-minutes: 3
         run: |
-          if ! command -v xvfb-run >/dev/null 2>&1; then
+          if ! command -v xvfb-run >/dev/null 2>&1 || ! command -v xdotool >/dev/null 2>&1; then
             sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true update
-            sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true install -y --no-install-recommends xvfb
+            sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true install -y --no-install-recommends xvfb xdotool
           fi
 
       - name: Fetch Camoucat browser
@@ -170,12 +170,12 @@ jobs:
           restore-keys: |
             camoucat-browser-v1-
 
-      - name: Ensure Xvfb is installed
+      - name: Ensure Xvfb & xdotool are installed
         timeout-minutes: 3
         run: |
-          if ! command -v xvfb-run >/dev/null 2>&1; then
+          if ! command -v xvfb-run >/dev/null 2>&1 || ! command -v xdotool >/dev/null 2>&1; then
             sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true update
-            sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true install -y --no-install-recommends xvfb
+            sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true install -y --no-install-recommends xvfb xdotool
           fi
 
       - name: Fetch Camoucat browser
@@ -228,12 +228,12 @@ jobs:
           restore-keys: |
             camoucat-browser-v1-
 
-      - name: Ensure Xvfb is installed
+      - name: Ensure Xvfb & xdotool are installed
         timeout-minutes: 3
         run: |
-          if ! command -v xvfb-run >/dev/null 2>&1; then
+          if ! command -v xvfb-run >/dev/null 2>&1 || ! command -v xdotool >/dev/null 2>&1; then
             sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true update
-            sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true install -y --no-install-recommends xvfb
+            sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::ForceIPv4=true install -y --no-install-recommends xvfb xdotool
           fi
 
       - name: Fetch Camoucat browser
